@@ -41,6 +41,7 @@ pub fn parse_spec(spec: str) -> Options fails { urlchecker.Error } {
     o
 }
 
+/// The API server and credentials that Kubernetes gives every pod.
 pub fn in_cluster() -> Access needs { std.sys.Env } fails { urlchecker.Error } {
     let host = std.sys.Env.var("KUBERNETES_SERVICE_HOST") ?? ""
     let port = std.sys.Env.var("KUBERNETES_SERVICE_PORT") ?? ""

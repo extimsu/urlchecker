@@ -22,6 +22,7 @@ before you upgrade.
   so a silent name server can't hold a check past its timeout. NSS modules such as
   mDNS are not consulted.
 - An HTTP target with a port above 65535 is refused at startup.
+- A negative duration in a flag is refused at startup, as in the config file.
 - Log timestamps are in UTC.
 - `--workers` is capped at 1000.
 - Error messages are worded differently.

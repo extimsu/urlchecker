@@ -192,7 +192,7 @@ priv fn parse_group(doc: yaml.Doc, name: str, raw: yaml.NodeId) -> Group fails {
 }
 
 /// Checks the values a typo would break.
-pub fn validate(c: Config) fails { urlchecker.Error } {
+priv fn validate(c: Config) fails { urlchecker.Error } {
     let durations = [
         ("timeout", c.timeout.clone()), ("warning_threshold", c.warning_threshold.clone()),
         ("critical_threshold", c.critical_threshold.clone()), ("retry_delay", c.retry_delay.clone()),
@@ -224,6 +224,7 @@ pub fn validate(c: Config) fails { urlchecker.Error } {
     }
 }
 
+/// Reads and checks a YAML or JSON config file.
 pub fn load(path: str) -> Config needs { std.sys.Fs } fails { urlchecker.Error } {
     let text = std.sys.Fs.read_text(path) catch {
         std.sys.IoError { kind, .. } => fail urlchecker.Error { msg: "failed to read configuration file $path: $kind" },

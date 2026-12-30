@@ -3,7 +3,8 @@
  * Rules this file keeps:
  * - No network I/O, no clock of its own, no globals, no signals. Blood moves the bytes.
  * - Every pointer from the caller is used during the call and never kept.
- * - Every handle is freed by exactly one *_free call, from its linear owner in native.blood.
+ * - A TLS handle is freed by exactly one uc_tls_free call, from its linear owner in native.blood.
+ *   A root set that loaded is never freed; see Roots there.
  * - The AWS-LC error queue is cleared on the way into every call that reads it.
  */
 #include <errno.h>
@@ -205,6 +206,7 @@ int32_t uc_tls_error(const uc_tls *t, uint8_t *out, size_t cap) {
 int32_t uc_tls_feed(uc_tls *t, const uint8_t *data, size_t len) {
     if (len == 0) return UC_DONE;
     if (len > INT_MAX) return UC_ERROR;
+    ERR_clear_error();
     return BIO_write(t->in, data, (int)len) == (int)len ? UC_DONE : fail(t, "out of memory");
 }
 

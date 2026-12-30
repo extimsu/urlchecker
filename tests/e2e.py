@@ -10,6 +10,7 @@ import http.server
 import json
 import os
 import re
+import shutil
 import signal
 import socket
 import ssl
@@ -144,6 +145,38 @@ def serve_http(cert=None, tls=None, handler=Site):
         srv.socket = ctx.wrap_socket(srv.socket, server_side=True, do_handshake_on_connect=False)
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     return srv.server_address[1]
+
+
+def serve_h2():
+    """A TLS server that speaks only HTTP/2: any request gets 200 and "over h2" in two frames."""
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    ctx.load_cert_chain(f"{TMP}/good.pem", f"{TMP}/good.key")
+    ctx.set_alpn_protocols(["h2"])
+    srv = socket.create_server(("127.0.0.1", 0))
+
+    def frame(kind, flags, stream, data=b""):
+        return struct.pack(">I", len(data))[1:] + bytes([kind, flags]) + struct.pack(">I", stream) + data
+
+    def handle(c):
+        with ctx.wrap_socket(c, server_side=True) as t:
+            r = t.makefile("rb")
+            assert r.read(24) == b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
+            t.sendall(frame(4, 0, 0))
+            while head := r.read(9):
+                size, kind, stream = int.from_bytes(head[:3]), head[3], int.from_bytes(head[5:])
+                r.read(size)
+                if kind == 1:  # HEADERS; 0x88 is ":status: 200" in HPACK
+                    t.sendall(frame(1, 4, stream, b"\x88") + frame(0, 0, stream, b"over ") + frame(0, 1, stream, b"h2"))
+
+    def quietly(c):
+        try:
+            handle(c)
+        except OSError:
+            pass
+
+    threading.Thread(target=lambda: [threading.Thread(target=quietly, args=(srv.accept()[0],), daemon=True).start()
+                                     for _ in iter(int, 1)], daemon=True).start()
+    return srv.getsockname()[1]
 
 
 def dns_name(n):
@@ -347,6 +380,8 @@ def test_cli():
         (["--config", "/nonexistent.yaml"], "/nonexistent.yaml"),
         (["--file", "/nonexistent.txt"], "/nonexistent.txt"),
         (["--exporter", "--discover-nodes", "tcp:0"], "invalid port"),
+        (["--exporter", "--url", "a:1", "--reload-interval=-1s"], 'invalid reload interval "-1s"'),
+        (["--url", "a:1", "--retry-delay=-1s"], 'invalid retry delay "-1s"'),
     ]:
         code, out, err = run(*args)
         assert code == 2 and want in err, f"{args}: exit {code}, {err}"
@@ -455,6 +490,19 @@ def test_https():
     Site.seen.clear()
     check(f"https://localhost:{TLS['wrong']}/ok", False)
     assert Site.seen == [], Site.seen
+
+
+def test_http2():
+    with Exporter("--url", f'https://localhost:{H2}/ body="^over h2$"', "--check-interval", "300ms") as e:
+        text = e.wait(r"^urlchecker_http_status_code{.*} 200$")
+        assert value(text, f'urlchecker_http_version{{url="https://localhost:{H2}/"}}') == 2
+        assert value(text, f'urlchecker_current_status{{protocol="https",url="https://localhost:{H2}/"}}') == 1
+
+
+def test_system_roots():
+    # The machine's own roots load, and do not vouch for the test CA.
+    code, out, _ = run("--retry-count", "0", "--url", f"https://localhost:{TLS['good']}/ok", env={"SSL_CERT_FILE": ""})
+    assert code == 1 and re.search("(?i)unknown authority|not trusted|issuer", out), out
 
 
 def test_dns():
@@ -581,6 +629,28 @@ def test_icmp():
     assert "nope.invalid" in e.err
 
 
+def test_icmp_address_change():
+    if not ROOT_LINUX or not (os.path.exists("/.dockerenv") or os.environ.get("CI")):
+        return "skipped: edits /etc/hosts, so only in a container or CI"
+    with open("/etc/hosts") as f:
+        before = f.read()
+
+    def point_to(ip):
+        with open("/etc/hosts", "w") as f:  # in place: a container's hosts file is a mount
+            f.write(f"{before}\n{ip} moving.test\n")
+
+    try:
+        point_to("127.0.0.3")
+        with Exporter("--url", "icmp://moving.test", "--ping-interval", "50ms", "--resolve-interval", "200ms") as e:
+            e.wait(r'^urlchecker_icmp_requests_total{host="moving.test",ip="127.0.0.3"} [2-9]')
+            point_to("127.0.0.4")
+            e.wait(r'^urlchecker_icmp_response_duration_seconds_count{host="moving.test",ip="127.0.0.4"} [2-9]')
+            assert "127.0.0.3" not in e.get()
+    finally:
+        with open("/etc/hosts", "w") as f:
+            f.write(before)
+
+
 def test_unprivileged_icmp():
     if not ROOT_LINUX:
         return "skipped: needs root on Linux"
@@ -604,6 +674,13 @@ def test_discovery():
     if os.path.exists(sa):
         return "skipped: this is a real pod"
     os.makedirs(sa)
+    try:
+        discovery_cases(sa)
+    finally:
+        shutil.rmtree(sa)
+
+
+def discovery_cases(sa):
     with open(f"{TMP}/ca.pem") as src, open(f"{sa}/ca.crt", "w") as dst:
         dst.write(src.read())
     with open(f"{sa}/token", "w") as f:
@@ -639,6 +716,7 @@ if __name__ == "__main__":
     TLS = {n: serve_http(n) for n in ("good", "expired", "wrong", "self", "client")}
     TLS["tls12"] = serve_http("good", ssl.TLSVersion.TLSv1_2)
     TLS["tls13"] = serve_http("good", ssl.TLSVersion.TLSv1_3)
+    H2 = serve_h2()
     KUBE = serve_http("good", handler=Kube)
 
     failed = 0

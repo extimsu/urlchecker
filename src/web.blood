@@ -18,7 +18,7 @@ priv const TEXT: str = "text/plain; version=0.0.4; charset=utf-8; escaping=under
 priv const OPEN_METRICS: str = "application/openmetrics-text; version=1.0.0; charset=utf-8; escaping=underscores"
 
 /// Whether a scraper's Accept header asks for OpenMetrics 1.0.0.
-pub fn wants_open_metrics(accept: str) -> bool {
+priv fn wants_open_metrics(accept: str) -> bool {
     for part in accept.split(",") {
         let p = std.text.lower(part.replace(" ", ""))
         if p.starts_with("application/openmetrics-text") && !p.ends_with(";q=0") {

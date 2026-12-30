@@ -23,7 +23,9 @@ pub struct Settings {
 }
 
 priv fn duration_of(name: str, text: str) -> i64 fails { Error } {
-    urlchecker.duration.parse(text) catch { _ => fail Error { msg: "invalid $name \"$text\" (use a duration like 500ms, 5s or 1m)" } }
+    let d = urlchecker.duration.parse(text) ?? -1
+    if d < 0 { fail Error { msg: "invalid $name \"$text\" (use a duration like 500ms, 5s or 1m)" } }
+    d
 }
 
 /// Reads the config file, applies the flags and loads the targets. The exporter calls it again to

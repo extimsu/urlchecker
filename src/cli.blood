@@ -26,7 +26,7 @@ pub struct Checked {
 
 /// The wait before retry `attempt`: the delay doubled each time, ±10%, capped at half the timeout.
 /// `jitter` is from 0 to 1.
-pub fn backoff(delay: i64, timeout: i64, attempt: i64, jitter: f64) -> i64 {
+priv fn backoff(delay: i64, timeout: i64, attempt: i64, jitter: f64) -> i64 {
     // Past the timeout the result no longer depends on the exact value, so stop doubling there.
     // The caps keep the doubling and the jitter from overflowing.
     let limit = std.num.min(timeout, std.i64.MAX / 4)
@@ -65,6 +65,7 @@ pub fn check_all(targets: Vec<urlchecker.target.Target>, o: Options, trust: urlc
     std.tasks.for_n_bounded(targets.len(), MAX_PARALLEL, { i => check_one(targets[i], o, trust) })
 }
 
+/// Records the results, retries included, for `--metrics`.
 pub fn record(mut s: urlchecker.store.Store, results: Vec<Checked>) {
     for r in results {
         let key = urlchecker.store.check_key(r.target.metric_name(), r.target.protocol)
@@ -138,7 +139,7 @@ priv fn json_object(fields: Vec<(str, str)>, pad: str) -> str {
 priv fn json_list(items: Vec<str>, pad: str) -> str { "[\n$pad${std.text.join(items, ",\n$pad")}\n${pad[0..pad.len() - 2]}]" }
 
 /// Every result, grouped, with a summary.
-pub fn nested_json(results: Vec<Checked>) -> str {
+priv fn nested_json(results: Vec<Checked>) -> str {
     let top: Vec<(str, str)> = []
     let healthy: u64 = 0
     let names = groups(results)

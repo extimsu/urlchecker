@@ -102,6 +102,8 @@ pub fn Store.new() -> Store {
     s
 }
 
+/// ponytail: a scan of a small list, built on each call. Make it a table if metric updates ever show
+/// up in a profile.
 priv fn index(f: Family) -> u64 {
     let i: u64 = 0
     for info in families() {
@@ -126,6 +128,7 @@ pub fn Store.inc(mut s: Store, f: Family, key: str) { s.update(f, key, { mut v =
 /// Creates a series at zero if it does not exist.
 pub fn Store.touch(mut s: Store, f: Family, key: str) { s.update(f, key, { mut _v => {} }) }
 
+/// Adds one observation to a histogram.
 pub fn Store.observe(mut s: Store, f: Family, key: str, value: f64) {
     let bounds = buckets(f)
     s.update(f, key, { mut v =>
@@ -150,8 +153,6 @@ pub fn Store.delete_prefix(mut s: Store, f: Family, prefix: str) {
 }
 
 pub fn Store.clear(mut s: Store, f: Family) { s.series[index(f)].clear() }
-
-pub fn Store.get(s: Store, f: Family, key: str) -> Option<Series> { s.series[index(f)].get_cloned(key) }
 
 /// Label text: `a="1",b="2"`, sorted by name, values escaped.
 pub fn labels(pairs: Vec<(str, str)>) -> str {

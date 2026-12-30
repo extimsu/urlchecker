@@ -38,7 +38,8 @@ priv const WANT_READ: i32 = -1
 
 /// The certificates a server's chain may end in. A root set is immutable once built, shared by every
 /// check, and lives as long as the process: it is never freed, so nothing can use a freed one.
-/// The cluster CA is loaded again only when its file changes.
+/// ponytail: a changed cluster CA leaks the old set, a few KB each time. Count references if CAs
+/// ever rotate by the minute.
 @derive(Copy)
 pub struct Roots { priv h: RootsHandle }
 

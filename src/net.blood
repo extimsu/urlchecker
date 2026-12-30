@@ -83,7 +83,7 @@ pub fn resolve(host: str, port: u16, version: str, deadline: u64) -> Vec<std.sys
 }
 
 /// The addresses a hosts file gives `host`.
-pub fn hosts_entries(text: str, host: str) -> Vec<str> {
+priv fn hosts_entries(text: str, host: str) -> Vec<str> {
     let out: Vec<str> = []
     let want = host.trim_matches(".")
     for raw in text.lines() {

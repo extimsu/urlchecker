@@ -17,6 +17,7 @@ stamp() {
 stamp VERSION "${VERSION:-dev}"
 stamp COMMIT "${COMMIT:-unknown}"
 stamp BUILD_DATE "${DATE:-unknown}"
+stamp BLOOD "$(sed -n 's/^ *toolchain: "\(.*\)"$/\1/p' "$root/package.blood")"
 cd "$tmp"
 blood pkg fetch
 # Without this the binary would need AVX2 on x86-64.

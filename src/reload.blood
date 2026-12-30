@@ -6,7 +6,7 @@ namespace urlchecker.reload
 pub fn unix_now() -> f64 needs { std.sys.Clock } { std.sys.Clock.wall().ns.to_f64() / 1e9 }
 
 /// A hash over the content of `files`; a missing file counts as empty.
-pub fn hash_files(files: Vec<str>) -> [u8; 32] needs { std.sys.Fs } {
+priv fn hash_files(files: Vec<str>) -> [u8; 32] needs { std.sys.Fs } {
     let h = std.crypto.Sha256.new()
     for f in files {
         h.update(std.bytes.of_str(f))

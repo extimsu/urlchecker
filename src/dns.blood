@@ -19,11 +19,11 @@ pub struct Conf {
 
 priv const CNAME: u16 = 5
 
-pub fn type_code(name: str) -> u16 {
+priv fn type_code(name: str) -> u16 {
     match name { "NS" => 2, "CNAME" => 5, "PTR" => 12, "MX" => 15, "TXT" => 16, "AAAA" => 28, "SRV" => 33, _ => 1 }
 }
 
-pub fn parse_conf(text: str) -> Conf {
+priv fn parse_conf(text: str) -> Conf {
     let c = Conf {}
     for raw in text.lines() {
         let line = raw.trim()
@@ -51,7 +51,7 @@ pub fn parse_conf(text: str) -> Conf {
 }
 
 /// The names to ask for, in order: with few dots, the search domains come first.
-pub fn candidates(name: str, conf: Conf) -> Vec<str> {
+priv fn candidates(name: str, conf: Conf) -> Vec<str> {
     let dots: u64 = 0
     for i in 0..name.len() { if name.byte(i) == '.' { dots += 1 } }
     let out: Vec<str> = []
@@ -62,7 +62,7 @@ pub fn candidates(name: str, conf: Conf) -> Vec<str> {
 }
 
 /// The reverse-lookup name of an IP address.
-pub fn arpa(ip: std.sys.IpAddr) -> str {
+priv fn arpa(ip: std.sys.IpAddr) -> str {
     let out = ""
     match ip {
         .V4(a) => {
@@ -203,7 +203,7 @@ priv fn rdata(m: [u8], rtype: u16, at: u64, len: u64) -> Record fails { Malforme
 }
 
 /// Reads a reply to the question (`id`, `name`, `rtype`).
-pub fn parse_reply(m: [u8], id: u16, name: str, rtype: u16) -> Reply {
+priv fn parse_reply(m: [u8], id: u16, name: str, rtype: u16) -> Reply {
     parse(m, id, name, rtype) catch { Malformed {} => .Other }
 }
 

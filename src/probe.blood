@@ -385,8 +385,8 @@ priv fn exchange_h2(w: Wire, url: http.Url, method: str, host: str, mut info: Ht
                     .Data { stream, bytes, end_stream } => if stream == id {
                         body.push_bytes(bytes)
                         done = end_stream
-                        if body.len() >= MAX_BODY {
-                            body.truncate(MAX_BODY)
+                        if body.len() >= w.max_body {
+                            body.truncate(w.max_body)
                             done = true
                         }
                         if !done {

@@ -35,10 +35,12 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo sysctl -w net.ipv4.ping_group_range="0 2147483647"
-          sudo python3 tests/e2e.py bin/urlchecker
+          sudo --preserve-env=CI python3 tests/e2e.py bin/urlchecker
       - name: end-to-end
         if: runner.os == 'macOS'
         run: python3 tests/e2e.py bin/urlchecker
+      - name: a public certificate verifies against the machine's roots
+        run: bin/urlchecker --url https://github.com/
 
   sanitizers:
     runs-on: ubuntu-latest
@@ -58,7 +60,7 @@ jobs:
       # certificate roots live as long as the process.
       - run: |
           sudo sysctl -w net.ipv4.ping_group_range="0 2147483647"
-          sudo ASAN_OPTIONS=detect_leaks=0 python3 tests/e2e.py bin/urlchecker
+          sudo --preserve-env=CI ASAN_OPTIONS=detect_leaks=0 python3 tests/e2e.py bin/urlchecker
 
   image:
     runs-on: ubuntu-latest

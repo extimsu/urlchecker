@@ -1,11 +1,11 @@
-/// Build information. The release build rewrites these three lines; see the Makefile.
+/// Build information. hack/build.sh rewrites these lines in a copy of the source.
 namespace urlchecker.version
 
 pub const VERSION: str = "dev"
 pub const COMMIT: str = "unknown"
 pub const BUILD_DATE: str = "unknown"
 
-pub const BLOOD: str = "0.0.28"
+pub const BLOOD: str = "unknown"
 
 pub fn text() -> str {
     let os = match std.os.target() { .Linux => "linux", .MacOs => "darwin", .Windows => "windows", .Wasm => "wasm" }

@@ -26,6 +26,7 @@ pub fn resolve(host: str, version: str, deadline: u64) -> std.sys.SocketAddr
     addrs[0]
 }
 
+/// Opens a socket to `addr`; `df` forbids fragmenting. Close it with `close`.
 pub fn Pinger.open(addr: std.sys.SocketAddr, size: u64, df: bool) -> Pinger
     needs { urlchecker.native.C, std.sys.Random, std.sys.Net } fails { urlchecker.Error } {
     let r = std.sys.Random.bytes(2) catch { _ => fail urlchecker.Error { msg: "no random bytes" } }
@@ -93,7 +94,7 @@ pub fn Pinger.ping(mut p: Pinger, timeout: u64) -> u64
 }
 
 /// RFC 1071 checksum.
-pub fn checksum(data: [u8]) -> u16 {
+priv fn checksum(data: [u8]) -> u16 {
     let sum: u64 = 0
     let i: u64 = 0
     while i < data.len {
@@ -104,7 +105,7 @@ pub fn checksum(data: [u8]) -> u16 {
     (0xffff - sum).to_u16()
 }
 
-pub fn echo_request(v6: bool, id: u16, seq: u16, data: [u8]) -> Vec<u8> {
+priv fn echo_request(v6: bool, id: u16, seq: u16, data: [u8]) -> Vec<u8> {
     let b = std.bytes.Bytes.new()
     b.push_byte(if v6 { 128 } else { 8 })
     b.push_byte(0)

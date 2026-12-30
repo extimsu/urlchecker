@@ -100,7 +100,7 @@ pub fn split_host_port(s: str) -> Option<(str, str)> {
 }
 
 /// The options valid for a protocol, sorted.
-pub fn option_names(protocol: str) -> str {
+priv fn option_names(protocol: str) -> str {
     match protocol {
         "icmp" => "df, ip, size, timeout",
         "http" | "https" => "body, follow, host, insecure, ip, method, status, timeout",
@@ -125,10 +125,8 @@ pub fn compile(pattern: str) -> regex.Matcher fails { urlchecker.Error } {
     }
 }
 
-priv fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
-
 /// Whether `s` is a comma list of 200, 2xx or 200-299.
-pub fn valid_status_spec(s: str) -> bool {
+priv fn valid_status_spec(s: str) -> bool {
     for part in s.split(",") {
         let p = part
         if p.len() != 3 && p.len() != 7 { return false }
@@ -136,9 +134,9 @@ pub fn valid_status_spec(s: str) -> bool {
             let c = p.byte(i)
             let ok = match i {
                 0 | 4 => c >= '1' && c <= '5',
-                1 | 2 => is_digit(c) || c == 'x',
+                1 | 2 => std.text.is_ascii_digit(c) || c == 'x',
                 3 => c == '-',
-                _ => is_digit(c),
+                _ => std.text.is_ascii_digit(c),
             }
             if !ok { return false }
         }
