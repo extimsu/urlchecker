@@ -12,6 +12,7 @@ its changes are in `charts/urlchecker/Chart.yaml` (`artifacthub.io/changes`).
 - A setup for monitoring virtual machines in `contrib/vm`: systemd units, a
   script that lists the servers of Hetzner Cloud projects, and Prometheus alert
   rules. The guide is `docs/monitor-vms.md`.
+- An Ansible role for the same setup, in `contrib/ansible`.
 
 ### Changed
 

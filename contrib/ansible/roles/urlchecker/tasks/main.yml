@@ -1,0 +1,90 @@
+---
+- name: Check the settings
+  ansible.builtin.assert:
+    that:
+      - ansible_facts['architecture'] in ['x86_64', 'aarch64']
+      - (urlchecker_hcloud_tokens + urlchecker_config.urls | default([])) | length > 0
+    fail_msg: Needs x86-64 or arm64, and urlchecker_hcloud_tokens or urlchecker_config.urls
+
+- name: Create the config directory
+  ansible.builtin.file:
+    path: /etc/urlchecker
+    state: directory
+    mode: "0755"
+
+# First, because urlchecker does not start without the target file.
+- name: Fill the targets from Hetzner Cloud
+  ansible.builtin.include_tasks: hetzner.yml
+  when: urlchecker_hcloud_tokens | length > 0
+
+- name: Download urlchecker
+  ansible.builtin.get_url:
+    url: "{{ urlchecker_release }}/{{ urlchecker_archive }}"
+    checksum: "sha256:{{ urlchecker_release }}/checksums.txt"
+    dest: "/var/cache/{{ urlchecker_archive }}"
+    mode: "0644"
+  vars: &release
+    urlchecker_release: "https://github.com/extimsu/urlchecker/releases/download/v{{ urlchecker_version }}"
+    urlchecker_archive: "urlchecker_{{ urlchecker_version }}_linux_{{ 'arm64' if ansible_facts['architecture'] == 'aarch64' else 'amd64' }}.tar.gz"
+
+- name: Install urlchecker
+  ansible.builtin.unarchive:
+    src: "/var/cache/{{ urlchecker_archive }}"
+    dest: /usr/local/bin
+    remote_src: true
+    include: [urlchecker]
+    owner: root
+    group: root
+    mode: "0755"
+  vars: *release
+  notify: Restart urlchecker
+
+- name: Write the config file
+  ansible.builtin.copy:
+    content: "{{ urlchecker_config | combine({'exporter': true}, urlchecker_file) | to_nice_yaml(width=1000) }}"
+    dest: /etc/urlchecker/config.yaml
+    mode: "0644"
+  vars:
+    urlchecker_file: "{{ {'file': '/etc/urlchecker/targets.txt'} if urlchecker_hcloud_tokens else {} }}"
+  notify: Restart urlchecker
+
+- name: Install the service
+  ansible.builtin.copy:
+    src: urlchecker.service
+    dest: /etc/systemd/system/urlchecker.service
+    mode: "0644"
+  notify: Restart urlchecker
+
+- name: Create the drop-in directory
+  ansible.builtin.file:
+    path: /etc/systemd/system/urlchecker.service.d
+    state: directory
+    mode: "0755"
+
+- name: Make the service read the config file
+  ansible.builtin.copy:
+    content: |
+      [Service]
+      ExecStart=
+      ExecStart=/usr/local/bin/urlchecker --config /etc/urlchecker/config.yaml
+    dest: /etc/systemd/system/urlchecker.service.d/ansible.conf
+    mode: "0644"
+  notify: Restart urlchecker
+
+- name: Start urlchecker
+  ansible.builtin.systemd_service:
+    name: urlchecker.service
+    state: started
+    enabled: true
+    daemon_reload: true
+
+- name: Apply changes now
+  ansible.builtin.meta: flush_handlers
+
+- name: Check that urlchecker runs
+  ansible.builtin.uri:
+    url: "http://localhost:{{ urlchecker_config.metrics_port | default(9090) }}/readyz"
+  register: urlchecker_ready
+  until: urlchecker_ready is success
+  retries: 10
+  delay: 1

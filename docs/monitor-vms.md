@@ -26,7 +26,7 @@ You need:
 - a read-only API token for each Hetzner Cloud project (**Security → API tokens** in the console);
 - Prometheus.
 
-All files are in [`contrib/vm`](../contrib/vm).
+All files are in [`contrib/vm`](../contrib/vm). There is also an Ansible role: do step 1, then go to [Install with Ansible](#install-with-ansible) instead of steps 2 to 4.
 
 ## 1. Choose the address to check
 
@@ -110,6 +110,53 @@ scrape_configs:
 | `UrlcheckerReloadFailed` | The target file has an error |
 
 For graphs, import the [Grafana dashboard](../README.md#graph-the-metrics-in-grafana).
+
+## Install with Ansible
+
+The role [`contrib/ansible/roles/urlchecker`](../contrib/ansible/roles/urlchecker) does steps 2 to 4. It needs ansible-core 2.15 or later on your machine, and a server with internet access to download urlchecker.
+
+1. Clone the repository and go to the Ansible folder. The role uses files from `contrib/vm`, so keep the clone together:
+
+   ```bash
+   git clone https://github.com/extimsu/urlchecker
+   cd urlchecker/contrib/ansible
+   ```
+
+2. Encrypt each API token:
+
+   ```bash
+   ansible-vault encrypt_string --stdin-name project1_token
+   ```
+
+3. Add the result and your settings to `playbook.yml`:
+
+   ```yaml
+   - hosts: all
+     become: true
+     vars:
+       project1_token: !vault |
+         ...
+     roles:
+       - role: urlchecker
+         vars:
+           urlchecker_hcloud_tokens: ["{{ project1_token }}"]
+           urlchecker_hcloud_args: --private --tcp 22
+   ```
+
+4. Run it. The comma after the host name is needed:
+
+   ```bash
+   ansible-playbook -i monitoring-server, playbook.yml --ask-vault-pass
+   ```
+
+| Variable | Default | Meaning |
+|----------|---------|---------|
+| `urlchecker_version` | `0.4.0` | Release to install |
+| `urlchecker_hcloud_tokens` | `[]` | API tokens, one per project |
+| `urlchecker_hcloud_args` | `--tcp 22` | Options of the target script, from step 3 |
+| `urlchecker_config` | `{workers: 50}` | Any [config file](../README.md#config-file) keys, such as `urls` for targets outside Hetzner Cloud |
+
+Run the playbook again to change a setting or upgrade. Then continue with step 5.
 
 ## Good to know
 
