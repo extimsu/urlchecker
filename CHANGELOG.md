@@ -5,6 +5,18 @@ All notable changes to urlchecker. The format follows
 [semantic versioning](https://semver.org/). The Helm chart has its own version;
 its changes are in `charts/urlchecker/Chart.yaml` (`artifacthub.io/changes`).
 
+## [Unreleased]
+
+### Changed
+
+- `workers` in the config file may be up to 1000, like `--workers`. The limit was 100.
+
+### Fixed
+
+- In metrics mode, `urlchecker_response_time_seconds` is the time of the last
+  attempt. It included retries and the waits between them, the same as
+  `urlchecker_check_duration_seconds`.
+
 ## [0.4.0] - 2026-12-30
 
 Rewritten from Go to [Blood](https://github.com/anomalyco/blood). Flags, config
@@ -116,6 +128,7 @@ before you upgrade. The Go version lives on in the
 - `--ping-interval`.
 - The official Helm chart, published to `oci://ghcr.io/extimsu/charts/urlchecker`.
 
+[Unreleased]: https://github.com/extimsu/urlchecker/compare/v0.4.0...HEAD
 [0.4.0]: https://github.com/extimsu/urlchecker/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/extimsu/urlchecker/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/extimsu/urlchecker/releases/tag/v0.2.0

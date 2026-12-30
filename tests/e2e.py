@@ -731,6 +731,9 @@ def test_metrics_mode():
     with Exporter("--url", f"127.0.0.1:{TCP},127.0.0.1:1", "--check-interval", "300ms", "--retry-count", "1", "--retry-delay", "10ms", mode="--metrics") as e:
         text = e.wait(r'^urlchecker_retry_attempts_total{protocol="tcp",url="127.0.0.1:1"} [2-9]')
         assert value(text, f'urlchecker_current_status{{protocol="tcp",url="127.0.0.1:{TCP}"}}') == 1
+        # The wait before the retry counts for the whole check, not for the response.
+        took = [value(text, f'urlchecker_{name}_seconds_sum{{protocol="tcp",url="127.0.0.1:1"}}') for name in ("response_time", "check_duration")]
+        assert took[0] < took[1], took
     assert e.out.count("😿") >= 2
     # A slow target does not hold back the others.
     start = time.time()

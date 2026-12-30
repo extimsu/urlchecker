@@ -386,7 +386,7 @@ Targets come from `--url` (comma-separated; commas inside quotes or `{}` don't s
 | `--metrics-port` | `9090` | Port for `/metrics`, `/healthz` and `/readyz` |
 | `--check-interval` | `30s` | Interval between checks of a TCP, UDP, HTTP or DNS target |
 | `--ping-interval` | `1s` | Interval between echo requests per ICMP target (exporter) |
-| `--workers` | `5` | Concurrent checks (exporter) |
+| `--workers` | `5` | Concurrent checks (exporter), at most 1000 |
 | `--reload-interval` | `30s` | How often to check the files for changes (exporter); `0` reloads only on SIGHUP |
 | `--resolve-interval` | `1m` | How often a pinger resolves its host name again (exporter) |
 | `--discover-nodes` | | Check every Kubernetes node: `icmp`, `tcp:<port>`, or both (exporter) |
@@ -436,8 +436,8 @@ TCP, UDP, HTTP and DNS checks use the labels `url` and `protocol`. ICMP checks u
 | `urlchecker_current_status` | gauge | `1` if the last check passed, else `0` |
 | `urlchecker_total_checks` | counter | Checks run |
 | `urlchecker_failed_checks` | counter | Checks failed |
-| `urlchecker_response_time_seconds` | histogram | Check time |
-| `urlchecker_check_duration_seconds` | histogram | Check time including retries |
+| `urlchecker_response_time_seconds` | histogram | Time of the check; with retries, of the last attempt |
+| `urlchecker_check_duration_seconds` | histogram | Time of the check including retries and the waits between them (metrics mode) |
 | `urlchecker_retry_attempts_total` | counter | Retries (one-shot and metrics modes) |
 
 HTTP and DNS add these, with the label `url`:
