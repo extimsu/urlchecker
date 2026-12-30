@@ -109,7 +109,10 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           version="${GITHUB_REF_NAME#v}"
+          # The changelog section of this version, then how to verify.
+          awk -v v="## [$version]" 'index($0, "## [") == 1 { on = index($0, v) == 1; next } on' CHANGELOG.md > notes.md
+          grep -q . notes.md || { echo "CHANGELOG.md has no section for $version"; exit 1; }
           printf '%s\n' "Images: \`$IMAGE:$version\`. Verify a signature with" \
-            "\`cosign verify $IMAGE:$version --certificate-identity-regexp 'https://github.com/extimsu/urlchecker/' --certificate-oidc-issuer https://token.actions.githubusercontent.com\`." > notes.md
+            "\`cosign verify $IMAGE:$version --certificate-identity-regexp 'https://github.com/extimsu/urlchecker/' --certificate-oidc-issuer https://token.actions.githubusercontent.com\`." >> notes.md
           pre=(); case "$version" in *-*) pre=(--prerelease) ;; esac
           gh release create "$GITHUB_REF_NAME" dist/* --verify-tag --generate-notes --notes-file notes.md "${pre[@]}"
