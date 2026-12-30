@@ -8,6 +8,10 @@ pub struct Group {
     pub has_overrides: bool = false
 }
 
+/// The most checks the exporter runs at once.
+/// ponytail: every worker is a thread, so there is a ceiling. Raise it with async probes.
+pub const MAX_WORKERS: i64 = 1000
+
 /// Every setting. The defaults are the command line's.
 pub struct Config {
     pub urls: Vec<str> = []
@@ -224,8 +228,8 @@ priv fn validate(c: Config) fails { urlchecker.Error } {
     if c.metrics_port < 1 || c.metrics_port > 65_535 {
         fail urlchecker.Error { msg: "invalid metrics_port ${c.metrics_port} (must be between 1 and 65535)" }
     }
-    if c.workers < 1 || c.workers > 100 {
-        fail urlchecker.Error { msg: "invalid workers ${c.workers} (must be between 1 and 100)" }
+    if c.workers < 1 || c.workers > MAX_WORKERS {
+        fail urlchecker.Error { msg: "invalid workers ${c.workers} (must be between 1 and $MAX_WORKERS)" }
     }
     if c.retry_count < 0 || c.retry_count > 10 {
         fail urlchecker.Error { msg: "invalid retry_count ${c.retry_count} (must be between 0 and 10)" }

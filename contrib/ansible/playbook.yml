@@ -1,0 +1,14 @@
+---
+# ansible-playbook -i monitoring-server, playbook.yml --ask-vault-pass
+- name: Monitor VMs with urlchecker
+  hosts: all
+  become: true
+  roles:
+    - role: urlchecker
+      vars:
+        # Encrypt each token: ansible-vault encrypt_string 'token' --name project1_token
+        # urlchecker_hcloud_tokens: ["{{ project1_token }}"]
+        urlchecker_config:
+          workers: 50
+          urls:
+            - https://example.com/ {team="web"}

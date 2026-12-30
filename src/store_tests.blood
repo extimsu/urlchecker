@@ -44,6 +44,15 @@ test "a forgotten target leaves no series behind" {
     assert s.render(false) == empty
 }
 
+test "the response time leaves out retries, the check duration includes them" {
+    let s = Store.new()
+    let t = urlchecker.target.parse("h:1", "tcp", "80")?
+    s.record(t, urlchecker.probe.Outcome { duration_ns: 250_000_000 }, 2.5)
+    let text = s.render(false)
+    assert text.contains("urlchecker_response_time_seconds_sum{protocol=\"tcp\",url=\"h:1\"} 0.25\n")
+    assert text.contains("urlchecker_check_duration_seconds_sum{protocol=\"tcp\",url=\"h:1\"} 2.5\n")
+}
+
 test "OpenMetrics writes counters and floats its own way" {
     let s = Store.new()
     s.inc(.Checks, "")

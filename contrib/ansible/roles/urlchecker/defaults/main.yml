@@ -1,0 +1,13 @@
+---
+urlchecker_version: "0.4.0"
+
+# Any key of the urlchecker config file. `urls` lists the targets that don't come from Hetzner.
+urlchecker_config:
+  workers: 50
+
+# Read-only Hetzner Cloud API tokens, one per project. With tokens, a timer adds every server to
+# the targets. Keep them in Ansible Vault. Removing them later does not remove the timer.
+urlchecker_hcloud_tokens: []
+
+# Options of hetzner-targets.py: --private, --tcp PORT, --selector SELECTOR.
+urlchecker_hcloud_args: --tcp 22

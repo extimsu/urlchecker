@@ -1,0 +1,13 @@
+---
+galaxy_info:
+  role_name: urlchecker
+  author: Alexander Extim
+  description: Runs the urlchecker exporter as a systemd service, with targets from Hetzner Cloud
+  license: MIT
+  min_ansible_version: "2.15"
+  platforms:
+    - name: Debian
+      versions: [bookworm, trixie]
+    - name: Ubuntu
+      versions: [jammy, noble]
+dependencies: []

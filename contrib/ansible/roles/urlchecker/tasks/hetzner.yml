@@ -1,0 +1,50 @@
+---
+- name: Install the target script
+  ansible.builtin.copy:
+    src: hetzner-targets.py
+    dest: /usr/local/bin/hetzner-targets.py
+    mode: "0755"
+  notify: Update targets
+
+- name: Write the API tokens
+  ansible.builtin.copy:
+    content: |
+      HCLOUD_TOKEN="{{ urlchecker_hcloud_tokens | join(' ') }}"
+    dest: /etc/urlchecker/hcloud.env
+    mode: "0600"
+  no_log: true
+  notify: Update targets
+
+- name: Install the target units
+  ansible.builtin.copy:
+    src: "{{ item }}"
+    dest: "/etc/systemd/system/{{ item }}"
+    mode: "0644"
+  loop: [urlchecker-targets.service, urlchecker-targets.timer]
+  notify: Update targets
+
+- name: Create the drop-in directory of the target service
+  ansible.builtin.file:
+    path: /etc/systemd/system/urlchecker-targets.service.d
+    state: directory
+    mode: "0755"
+
+- name: Set the options of the target script
+  ansible.builtin.copy:
+    content: |
+      [Service]
+      ExecStart=
+      ExecStart=/usr/local/bin/hetzner-targets.py {{ urlchecker_hcloud_args }} /etc/urlchecker/targets.txt
+    dest: /etc/systemd/system/urlchecker-targets.service.d/ansible.conf
+    mode: "0644"
+  notify: Update targets
+
+- name: Start the timer
+  ansible.builtin.systemd_service:
+    name: urlchecker-targets.timer
+    state: started
+    enabled: true
+    daemon_reload: true
+
+- name: Update targets before urlchecker starts
+  ansible.builtin.meta: flush_handlers

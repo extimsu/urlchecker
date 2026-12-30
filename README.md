@@ -10,6 +10,8 @@ Contents:
 - [How-to guides](#how-to-guides): recipes for common jobs.
 - [Reference](#reference): target syntax, options, flags, config file, endpoints and metrics.
 - [Explanation](#explanation): how the checks work and what they do not tell you.
+- [Monitor virtual machines](docs/monitor-vms.md): a systemd service that checks every Hetzner Cloud VM.
+- [Architecture](docs/architecture.md): how the program works inside, with diagrams.
 - [Helm chart](charts/urlchecker/README.md): every value of the Kubernetes chart.
 - [Changelog](CHANGELOG.md).
 
@@ -85,7 +87,7 @@ You get one JSON object per target, in the order of the file, and then a summary
 
 - **Pass condition.** By default a status from 200 to 399 passes. Set `status` to `200`, `2xx`, `200-299` or `200,301`.
 - **Body.** `body` is a regular expression that must match the first MiB of the body.
-- **Redirects.** They are followed (up to 10); `follow=false` checks the redirect itself.
+- **Redirects.** Up to 9 are followed; `follow=false` checks the redirect itself.
 - **Request.** `method=HEAD` changes the method, and `host=api.internal` sets the `Host` header.
 
 Each check uses a new connection, so the DNS, connect and TLS times are measured every time.
@@ -162,7 +164,9 @@ icmp://10.0.50.101 size=1472 df=true
 
 ### Ping over IPv6
 
-IPv6 addresses work as they are: `icmp://2001:db8::1`, `[2001:db8::1]:443`. A host name resolves to IPv4 first. Add `ip=6` to use its IPv6 address, or `ip=4` to force IPv4. The same option applies to TCP, UDP, HTTP and DNS targets.
+IPv6 addresses work as they are: `icmp://2001:db8::1`, `[2001:db8::1]:443`. A ping to a host name prefers IPv4. Add `ip=6` to use its IPv6 address, or `ip=4` to force IPv4.
+
+The same option applies to TCP, UDP, HTTP and DNS targets. Without it, TCP and HTTP checks try every address of the name until one connects, so add `ip=4` or `ip=6` to test one family.
 
 ### Label targets
 
@@ -185,12 +189,14 @@ Join on `instance` as well: every urlchecker instance exports its own `urlchecke
 
 ### Change targets without a restart
 
-The exporter reloads its config and target files in two cases:
+The exporter reloads its targets from the config and target files in two cases:
 
 - **On SIGHUP.**
 - **When the files' content changes.** It checks every `--reload-interval`, 30 seconds by default.
 
-Only added and removed targets start or stop. Removed targets' series are deleted, and added targets are checked at once.
+Only added and removed targets start or stop. Removed targets' series are deleted, and added targets are checked at once. A target whose options, labels or group changed counts as removed and added.
+
+Other settings, such as intervals, workers and the log level, need a restart.
 
 A file that fails to load keeps the current targets. It also sets `urlchecker_config_last_reload_successful` to 0 and logs the file and line. In Kubernetes, edit the ConfigMap: the kubelet syncs it into the pod within about a minute.
 
@@ -216,7 +222,7 @@ securityContext:
     add: [NET_RAW]
 ```
 
-If neither socket can be opened, the target is reported down with `open ICMP socket: raw: ...; unprivileged: ...`, and urlchecker tries again on every interval.
+If neither socket can be opened, the target is reported down with `open ICMP socket: ... (needs CAP_NET_RAW, or a group in net.ipv4.ping_group_range)`, and urlchecker tries again on every interval.
 
 ### Run the exporter in Docker
 
@@ -227,6 +233,12 @@ docker run -d --name urlchecker -p 9090:9090 \
 ```
 
 `docker.io/extim/urlchecker` has the same images.
+
+### Run the exporter as a systemd service
+
+[`contrib/vm/urlchecker.service`](contrib/vm/urlchecker.service) runs the exporter as an unprivileged user that may open ICMP sockets. It reads `/etc/urlchecker/targets.txt`.
+
+[Monitor virtual machines on Hetzner Cloud](docs/monitor-vms.md) is the full guide: it fills that file from the Hetzner API and adds alert rules.
 
 ### Deploy on Kubernetes with the Helm chart
 
@@ -239,6 +251,8 @@ helm install probe oci://ghcr.io/extimsu/charts/urlchecker \
   --set serviceMonitor.enabled=true --set prometheusRule.enabled=true
 helm test probe -n monitoring
 ```
+
+Chart 0.3.0 installs urlchecker 0.3.0 by default, the last version written in Go. To run the version this README describes, add `--set image.tag=0.4.0`.
 
 The [chart README](charts/urlchecker/README.md) lists every value. It also covers ICMP privileges in each mode, Pod Security levels, alert rules and the Grafana dashboard.
 
@@ -342,7 +356,7 @@ Targets come from `--url` (comma-separated; commas inside quotes or `{}` don't s
 | Option | Protocols | Default | Meaning |
 |--------|-----------|---------|---------|
 | `timeout` | all | `--timeout` | Timeout for this target |
-| `ip` | all | IPv4 first | `4` or `6`: address family to resolve and connect with |
+| `ip` | all | either; ICMP prefers IPv4 | `4` or `6`: address family to resolve and connect with |
 | `size` | icmp | 10 bytes | Echo payload in bytes, 0 to 65000 |
 | `df` | icmp | `false` | Set don't-fragment (Linux) |
 | `method` | http(s) | `GET` | Request method |
@@ -358,9 +372,9 @@ Targets come from `--url` (comma-separated; commas inside quotes or `{}` don't s
 
 | Mode | Flag | Behaviour |
 |------|------|-----------|
-| One-shot | none | Checks every target once, with retries, prints the results and exits. |
+| One-shot | none | Checks every target once, up to 32 at a time, with retries, prints the results and exits. |
 | Metrics | `--metrics` | Repeats the one-shot check every `--check-interval` and serves metrics. |
-| Exporter | `--exporter` | A pool of `--workers` checks the TCP, UDP, HTTP and DNS targets every `--check-interval`, without retries. Each ICMP target gets its own pinger, which sends one echo every `--ping-interval`. Reloads its files and can discover Kubernetes nodes. |
+| Exporter | `--exporter` | A pool of `--workers` checks the TCP, UDP, HTTP and DNS targets every `--check-interval`, without retries. Pings each ICMP target every `--ping-interval`. Reloads its targets and can discover Kubernetes nodes. |
 
 ### Exit codes
 
@@ -386,7 +400,7 @@ Targets come from `--url` (comma-separated; commas inside quotes or `{}` don't s
 | `--metrics-port` | `9090` | Port for `/metrics`, `/healthz` and `/readyz` |
 | `--check-interval` | `30s` | Interval between checks of a TCP, UDP, HTTP or DNS target |
 | `--ping-interval` | `1s` | Interval between echo requests per ICMP target (exporter) |
-| `--workers` | `5` | Concurrent checks (exporter) |
+| `--workers` | `5` | Concurrent checks (exporter), at most 1000 |
 | `--reload-interval` | `30s` | How often to check the files for changes (exporter); `0` reloads only on SIGHUP |
 | `--resolve-interval` | `1m` | How often a pinger resolves its host name again (exporter) |
 | `--discover-nodes` | | Check every Kubernetes node: `icmp`, `tcp:<port>`, or both (exporter) |
@@ -396,7 +410,7 @@ Targets come from `--url` (comma-separated; commas inside quotes or `{}` don't s
 | `--warn-threshold` | `500ms` | Response time shown as 🟡 |
 | `--crit-threshold` | `1s` | Response time shown as 🔴 |
 | `--retry-count` | `3` | Retries after a failed check (one-shot and metrics modes) |
-| `--retry-delay` | `1s` | First retry delay, doubled each retry |
+| `--retry-delay` | `1s` | First retry delay, doubled each retry, ±10%. A delay longer than the timeout becomes half the timeout. |
 | `--log-level` | `info` | `debug`, `info`, `warn` or `error` |
 | `--log-format` | `text` | `text` or `json`, to stderr |
 | `--version` | `false` | Print the version |
@@ -416,7 +430,18 @@ The config keys match the flags in snake_case:
 | Discovery | `discover_nodes`, `discover_exclude_self`, `discovery_interval` |
 | Logging | `log_level`, `log_format` |
 
-The file is layered on the defaults, so it only needs the keys it changes. The `circuit_breaker_*` keys and per-group overrides are deprecated: they still parse, log a warning and are ignored.
+The file is layered on the defaults, so it only needs the keys it changes. In the file, `workers` must be from 1 to 1000 and `retry_count` from 0 to 10. The `circuit_breaker_*` keys and per-group overrides are deprecated: they still parse, log a warning and are ignored.
+
+### Environment variables
+
+| Variable | Meaning |
+|----------|---------|
+| `SSL_CERT_FILE` | PEM file with the trusted root certificates, instead of the system's |
+| `SSL_CERT_DIR` | Directories with more trusted root certificates, separated by colons |
+| `NODE_NAME` | The node that `--discover-exclude-self` skips |
+| `KUBERNETES_SERVICE_HOST`, `KUBERNETES_SERVICE_PORT` | The API server for node discovery. Kubernetes sets them in every pod. |
+
+Root certificates are loaded once, at startup.
 
 ### Endpoints
 
@@ -429,16 +454,16 @@ The file is layered on the defaults, so it only needs the keys it changes. The `
 
 ### Metrics
 
-TCP, UDP, HTTP and DNS checks use the labels `url` and `protocol`. ICMP checks use them too, in one-shot and metrics modes. For HTTP, `url` is the full URL; for DNS it is `dns://resolver/name`.
+TCP, UDP, HTTP and DNS checks use the labels `url` and `protocol`. ICMP checks use them too, in metrics mode. For HTTP, `url` is the full URL; for DNS it is `dns://resolver/name`.
 
 | Metric | Type | Meaning |
 |--------|------|---------|
 | `urlchecker_current_status` | gauge | `1` if the last check passed, else `0` |
 | `urlchecker_total_checks` | counter | Checks run |
 | `urlchecker_failed_checks` | counter | Checks failed |
-| `urlchecker_response_time_seconds` | histogram | Check time |
-| `urlchecker_check_duration_seconds` | histogram | Check time including retries |
-| `urlchecker_retry_attempts_total` | counter | Retries (one-shot and metrics modes) |
+| `urlchecker_response_time_seconds` | histogram | Time of the check; with retries, of the last attempt |
+| `urlchecker_check_duration_seconds` | histogram | Time of the check including retries and the waits between them (metrics mode) |
+| `urlchecker_retry_attempts_total` | counter | Retries (metrics mode) |
 
 HTTP and DNS add these, with the label `url`:
 
@@ -479,6 +504,23 @@ About the exporter itself:
 
 ## Explanation
 
+### How it fits together
+
+```mermaid
+flowchart LR
+    src["Flags, config file,<br/>target file"] --> list["Target list"]
+    k8s["Kubernetes nodes<br/>(exporter)"] --> list
+    list --> checks["TCP, UDP, HTTP(S)<br/>and DNS checks"]
+    list --> ping["ICMP pings"]
+    checks --> results["Results"]
+    ping --> results
+    results --> out["Text or JSON,<br/>exit code"]
+    results --> metrics["/metrics"]
+    prom["Prometheus"] -->|scrapes| metrics
+```
+
+One-shot mode prints the results and exits. Exporter mode repeats the checks and keeps the latest results for Prometheus. The [architecture page](docs/architecture.md) follows each step in detail.
+
 ### How a check works
 
 - **TCP.** A TCP check opens a connection and closes it right away. It passes when the handshake completes within the timeout, so it proves something is listening, not what the service returns.
@@ -486,7 +528,7 @@ About the exporter itself:
 - **HTTP.**
   - An HTTP check makes a full request on a new connection, reads up to 1 MiB of the body, and compares the status and body with the options.
   - Over redirects, the phases add up.
-- **DNS.** A DNS check asks one resolver for one record type, over UDP with TCP fallback.
+- **DNS.** A DNS check asks for one record type, over UDP with TCP fallback. It asks the resolver in the target, or the system's name servers when there is none.
 
 ### Why ICMP has its own loop
 
@@ -536,12 +578,12 @@ urlchecker is written in [Blood](https://github.com/anomalyco/blood). Versions u
 - **Workers:** each one is a thread, so `--workers` is capped at 1000.
 - **DNS on macOS:** the system resolver can't be interrupted, so a check can outlast its timeout while a name server is silent. On Linux the timeout holds.
 - **Duplicate targets:** a target can be listed only once, because two copies would write the same series. To ping one host with two payload sizes, use its name and its IP.
-- **Sockets:** there is one socket per ICMP target. That's fine for tens of targets; a shared socket would scale better to hundreds.
+- **Sockets:** there is one socket per ICMP target. In a test with local addresses, 3000 targets worked with half a CPU core and 30 MB of memory. Raise the open-file limit (`ulimit -n`) above the number of targets, or the rest cannot be checked.
 - **`df=true`:** it is Linux only.
 - **Ports are numbers:** `host:22`, not `host:ssh`.
 - **Discovery:**
   - It checks one InternalIP per node: IPv4 on dual-stack nodes.
-  - Discovery settings need a restart; reload covers only the files.
+- **Reload:** it covers only the target list. Every other setting, discovery included, needs a restart.
 
 ## License
 

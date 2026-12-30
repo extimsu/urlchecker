@@ -69,9 +69,13 @@ test "anchors work and merge keys are refused aloud" {
     assert (try parse("a: &x {port: \"1\"}\n<<: *x\n")).is_err()
 }
 
+test "the config file takes as many workers as the flag" {
+    assert parse("workers: 1000")?.workers == 1000
+}
+
 test "bad settings are refused" {
     for text in [
-        "timeout: invalid", "timeout: -1s", "metrics_port: 70000", "metrics_port: 0", "workers: 0", "workers: 101",
+        "timeout: invalid", "timeout: -1s", "metrics_port: 70000", "metrics_port: 0", "workers: 0", "workers: 1001",
         "retry_count: 15", "retry_count: -1", "retry_count: many", "metrics: \"maybe\"", "urls: example.com", "urls: [[a]]",
         "log_level: loud", "log_format: xml", "groups: [a]", "groups: {a: 1}", "- a\n- b", "port: 1\nport: 2", "urls: [", "a: *missing",
     ] {

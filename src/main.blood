@@ -203,8 +203,7 @@ priv fn serve(s: Settings, flags: Vec<(str, str)>, trust: urlchecker.probe.Trust
             if s.cfg.exporter {
                 urlchecker.exporter.set_listed(state, s.targets)
                 urlchecker.exporter.run(state, urlchecker.exporter.Options {
-                    // ponytail: every worker is a thread, so there is a ceiling. Raise it with async probes.
-                    workers: std.num.min(std.num.max(s.cfg.workers, 1), 1000).to_u64(),
+                    workers: std.num.min(std.num.max(s.cfg.workers, 1), urlchecker.config.MAX_WORKERS).to_u64(),
                     check_interval: s.check_interval.to_u64(),
                     ping_interval: s.ping_interval.to_u64(),
                     timeout: s.timeout.to_u64(),

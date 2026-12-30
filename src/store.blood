@@ -173,13 +173,14 @@ pub fn check_key(url: str, protocol: str) -> str { labels([("url", url.clone()),
 
 pub fn icmp_key(host: str, ip: str) -> str { labels([("host", host.clone()), ("ip", ip.clone())]) }
 
-/// Records one check of a target that is not pinged by the exporter.
+/// Records one check of a target that is not pinged by the exporter. `seconds` includes retries and
+/// the waits between them; the response time is that of the last attempt alone.
 pub fn Store.record(mut s: Store, t: urlchecker.target.Target, o: urlchecker.probe.Outcome, seconds: f64) {
     let name = t.metric_name()
     let key = check_key(name, t.protocol)
     s.inc(.Checks, key)
     if !o.ok() { s.inc(.Failed, key) }
-    s.observe(.ResponseTime, key, seconds)
+    s.observe(.ResponseTime, key, urlchecker.probe.seconds(o.duration_ns))
     s.observe(.CheckDuration, key, seconds)
     s.set(.Status, key, if o.ok() { 1.0 } else { 0.0 })
 

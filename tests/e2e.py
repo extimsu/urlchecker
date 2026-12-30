@@ -449,6 +449,49 @@ def test_discovery_flags():
     assert code == 2 and "$NODE_NAME" in err, err
 
 
+def test_hetzner_targets():
+    def server(name, v4=None, v6=None, private=None):
+        return {"name": name, "location": {"name": "fsn1"}, "private_net": [{"network": 1, "ip": private}] if private else [],
+                "public_net": {"ipv4": v4 and {"ip": v4}, "ipv6": v6 and {"ip": v6}}}
+
+    projects = {"one": [[server("web", "127.0.0.1", "2001:db8:1::/64", "10.0.0.2")], [server("v6", None, "2001:db8:2::/64")]],
+                "two": [[server("db", None, None, "10.0.0.2")]], "empty": [[]]}
+
+    class Api(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def do_GET(self):
+            pages = projects.get(self.headers["Authorization"].removeprefix("Bearer "))
+            page = int(re.search(r"[?&]page=(\d+)", self.path)[1])
+            reply = pages and {"servers": pages[page - 1], "meta": {"pagination": {"next_page": page + 1 if page < len(pages) else None}}}
+            self.send_response(200 if pages else 401)
+            self.end_headers()
+            self.wfile.write(json.dumps(reply).encode())
+
+    env = {**os.environ, "HCLOUD_ENDPOINT": f"http://127.0.0.1:{serve_http(handler=Api)}"}
+    script, out = os.path.join(os.path.dirname(os.path.abspath(__file__)), "../contrib/vm/hetzner-targets.py"), f"{TMP}/hetzner.targets"
+
+    def update(token, *args):
+        p = subprocess.run([sys.executable, script, *args, out], capture_output=True, text=True, env={**env, "HCLOUD_TOKEN": token})
+        with open(out) as f:
+            return p.returncode, [line for line in f.read().splitlines() if line[0] != "#"], p.stderr
+
+    web, v6 = '{vm="web", location="fsn1"}', '{vm="v6", location="fsn1"}'
+    want = [f"icmp://127.0.0.1 {web}", f"icmp://2001:db8:2::1 {v6}", f"tcp://127.0.0.1:{TCP} {web}", f"tcp://[2001:db8:2::1]:{TCP} {v6}"]
+    code, got, err = update("one two", "--tcp", str(TCP))
+    assert code == 0 and got == want and "skipped db: no public address" in err, (code, got, err)
+    # urlchecker takes the file as it is.
+    with Exporter("--file", out) as e:
+        e.wait(rf'^urlchecker_target_info{{location="fsn1",protocol="tcp",target="127.0.0.1:{TCP}",vm="web"}} 1$')
+    # A bad token, also next to a good one, and an empty project keep the old file.
+    for token in ("bad", "one bad", "empty"):
+        code, got, err = update(token)
+        assert code == 1 and got == want and "keeping the old file" in err, (token, code, got, err)
+    code, got, err = update("one two", "--private")
+    assert code == 0 and got == [f"icmp://10.0.0.2 {web}"] and "skipped db: 10.0.0.2 is already used by web" in err, (code, got, err)
+
+
 def test_tcp_udp():
     check(f"127.0.0.1:{TCP}", pattern=rf"^🟢 \[\+\] \[tcp\]  127\.0\.0\.1:{TCP} \(0\.\d\d\ds\)\n$")
     check(f"tcp://localhost:{TCP}")
@@ -731,6 +774,9 @@ def test_metrics_mode():
     with Exporter("--url", f"127.0.0.1:{TCP},127.0.0.1:1", "--check-interval", "300ms", "--retry-count", "1", "--retry-delay", "10ms", mode="--metrics") as e:
         text = e.wait(r'^urlchecker_retry_attempts_total{protocol="tcp",url="127.0.0.1:1"} [2-9]')
         assert value(text, f'urlchecker_current_status{{protocol="tcp",url="127.0.0.1:{TCP}"}}') == 1
+        # The wait before the retry counts for the whole check, not for the response.
+        took = [value(text, f'urlchecker_{name}_seconds_sum{{protocol="tcp",url="127.0.0.1:1"}}') for name in ("response_time", "check_duration")]
+        assert took[0] < took[1], took
     assert e.out.count("😿") >= 2
     # A slow target does not hold back the others.
     start = time.time()
