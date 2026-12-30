@@ -90,7 +90,7 @@ Releasing
 Maintainers release by pushing a tag. CI does the rest:
 
 * `vX.Y.Z` runs `.github/workflows/release.yaml`. It builds the
-  binaries, archives, checksums and SBOMs, and the multi-arch images
+  binaries, archives, checksums and an SBOM, and the multi-arch images
   `ghcr.io/extimsu/urlchecker:X.Y.Z` (also `docker.io/extim/urlchecker` when the
   `DOCKERHUB_USERNAME` and `DOCKERHUB_TOKEN` secrets are set). It signs the
   images and the checksum file with cosign keyless and publishes a GitHub release.

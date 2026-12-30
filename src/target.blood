@@ -117,10 +117,96 @@ pub fn parse_bool(v: str) -> bool fails { urlchecker.Error } {
     }
 }
 
+/// Rewrites what Go's syntax allows and the regex package does not: a `{` that starts no repetition
+/// is a literal, as in `{"status"`, and `\Q...\E` quotes.
+priv fn portable(pattern: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let n = pattern.len()
+    let i: u64 = 0
+    let class = false
+    while i < n {
+        let c = pattern.byte(i)
+        if c == '\\' && i + 1 < n {
+            let next = pattern.byte(i + 1)
+            if next == 'Q' && !class {
+                let rest = pattern[i + 2..n].clone()
+                let len = rest.find("\\E") ?? rest.len()
+                for j in 0..len {
+                    if rest.byte(j) < 128 && !std.text.is_ascii_alnum(rest.byte(j)) { out.push_byte('\\') }
+                    out.push_byte(rest.byte(j))
+                }
+                i += 2 + len + 2
+                continue
+            }
+            out.push_byte(c)
+            out.push_byte(next)
+            i += 2
+            // \p{Greek}, \x{1F600}
+            if (next == 'p' || next == 'P' || next == 'x') && i < n && pattern.byte(i) == '{' {
+                while i < n && pattern.byte(i) != '}' {
+                    out.push_byte(pattern.byte(i))
+                    i += 1
+                }
+            }
+            continue
+        }
+        if class {
+            // [:alpha:] inside a class
+            if c == '[' && i + 1 < n && pattern.byte(i + 1) == ':' {
+                let rest = pattern[i..n].clone()
+                if (try rest.find(":]")) is .Ok(end) {
+                    out.push_str(rest[0..end + 2])
+                    i += end + 2
+                    continue
+                }
+            }
+            if c == ']' { class = false }
+        } else if c == '[' {
+            class = true
+            out.push_byte(c)
+            i += 1
+            if i < n && pattern.byte(i) == '^' { out.push_byte('^'); i += 1 }
+            // A ] that comes first is a member.
+            if i < n && pattern.byte(i) == ']' { out.push_str("\\]"); i += 1 }
+            continue
+        } else if (c == '{' && !repeats(pattern, i)) || c == '}' && !closes(pattern, i) {
+            out.push_byte('\\')
+        }
+        out.push_byte(c)
+        i += 1
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Whether the `{` at `at` starts `{2}`, `{2,}` or `{2,5}`.
+priv fn repeats(p: str, at: u64) -> bool {
+    let i = at + 1
+    let digits: u64 = 0
+    while i < p.len() && std.text.is_ascii_digit(p.byte(i)) { digits += 1; i += 1 }
+    if digits == 0 { return false }
+    if i < p.len() && p.byte(i) == ',' {
+        i += 1
+        while i < p.len() && std.text.is_ascii_digit(p.byte(i)) { i += 1 }
+    }
+    i < p.len() && p.byte(i) == '}'
+}
+
+/// Whether the `}` at `at` ends a repetition.
+priv fn closes(p: str, at: u64) -> bool {
+    let i = at
+    while i > 0 {
+        i -= 1
+        let c = p.byte(i)
+        if c == '{' { return repeats(p, i) }
+        if c != ',' && !std.text.is_ascii_digit(c) { return false }
+    }
+    false
+}
+
 /// Compiles a pattern the way every matcher in the program does: linear time, no backtracking, so
 /// a pattern from a config file cannot hang a check.
 pub fn compile(pattern: str) -> regex.Matcher fails { urlchecker.Error } {
-    regex.Matcher.compile(pattern, regex.CompileOptions { budget: .Runtime }) catch {
+    regex.Matcher.compile(portable(pattern), regex.CompileOptions { budget: .Runtime }) catch {
         regex.Refused { why, .. } => fail urlchecker.Error { msg: "invalid regular expression: $why" },
     }
 }
@@ -298,7 +384,11 @@ priv fn parse_http(s: str, proto: str, rest: str) -> Target fails { urlchecker.E
     let query_at = tail.find("?") ?? tail.len()
     let path = escape(tail[0..query_at].clone(), s)?
     if path.is_empty() { path = "/" }
-    let query = escape(tail[query_at..tail.len()].clone(), s)?
+    // As in Go, a query goes out as written.
+    let query = tail[query_at..tail.len()].clone()
+    for i in 0..query.len() {
+        if query.byte(i) < ' ' || query.byte(i) == 127 { fail urlchecker.Error { msg: "target \"$s\": invalid control character in URL" } }
+    }
     Target {
         protocol: proto.clone(),
         host: host.clone(),
@@ -311,7 +401,7 @@ priv fn parse_http(s: str, proto: str, rest: str) -> Target fails { urlchecker.E
 
 /// Percent-encodes the bytes a request line may not carry, and refuses control bytes and broken
 /// `%` escapes. Everything else stays as written.
-priv fn escape(part: str, line: str) -> str fails { urlchecker.Error } {
+pub fn escape(part: str, line: str) -> str fails { urlchecker.Error } {
     let out = ""
     let i: u64 = 0
     let from: u64 = 0

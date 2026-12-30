@@ -3,7 +3,7 @@ namespace urlchecker.cli
 
 /// Concurrent checks.
 /// ponytail: fixed bound; make it a flag if someone checks thousands of targets at once.
-priv const MAX_PARALLEL: u64 = 32
+pub const MAX_PARALLEL: u64 = 32
 
 pub struct Options {
     /// Nanoseconds.
@@ -45,7 +45,7 @@ priv fn jitter() -> f64 needs { std.sys.Random } {
     std.bytes.load_u16_be(r, 0).to_f64() / 65_535.0
 }
 
-priv fn check_one(t: urlchecker.target.Target, o: Options, trust: urlchecker.probe.Trust) -> Checked
+pub fn check_one(t: urlchecker.target.Target, o: Options, trust: urlchecker.probe.Trust) -> Checked
     needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.Fs, urlchecker.native.C } {
     let start = std.sys.Clock.now()
     let retries: u64 = 0
@@ -65,13 +65,14 @@ pub fn check_all(targets: Vec<urlchecker.target.Target>, o: Options, trust: urlc
     std.tasks.for_n_bounded(targets.len(), MAX_PARALLEL, { i => check_one(targets[i], o, trust) })
 }
 
-/// Records the results, retries included, for `--metrics`.
-pub fn record(mut s: urlchecker.store.Store, results: Vec<Checked>) {
-    for r in results {
-        let key = urlchecker.store.check_key(r.target.metric_name(), r.target.protocol)
-        for _ in 0..r.retries { s.inc(.Retries, key) }
-        s.record(r.target, r.outcome, r.seconds)
-    }
+/// Records one result, retries included, for `--metrics`.
+pub fn record(mut s: urlchecker.store.Store, r: Checked) {
+    let key = urlchecker.store.check_key(r.target.metric_name(), r.target.protocol)
+    for _ in 0..r.retries { s.inc(.Retries, key) }
+    s.record(r.target, r.outcome, r.seconds)
+}
+
+pub fn record_groups(mut s: urlchecker.store.Store, results: Vec<Checked>) {
     for g in groups(results) {
         let c = count(results, g)
         s.group(g, c.0, c.1)

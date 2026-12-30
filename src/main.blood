@@ -131,9 +131,33 @@ priv fn run(args: Vec<str>) -> u8 needs { std.sys.Host, urlchecker.native.C, std
         let trust = urlchecker.probe.Trust.load()
         if s.cfg.exporter || s.cfg.metrics { return serve(s, flags, trust) }
         let o = s.options()
-        let results = urlchecker.cli.check_all(s.targets, o, trust)
+        let results = check_once(s.targets, o, trust)
         let _ = try std.sys.Stdio.write_out(std.bytes.of_str(urlchecker.cli.report(results, o)))
         if urlchecker.cli.all_up(results) { 0 } else { EXIT_DOWN }
+    }
+}
+
+/// Checks every target. SIGINT or SIGTERM cuts the rest short, and what is known is still printed.
+priv fn check_once(targets: Vec<urlchecker.target.Target>, o: urlchecker.cli.Options, trust: urlchecker.probe.Trust) -> Vec<urlchecker.cli.Checked>
+    needs { std.sys.Host, urlchecker.native.C, std.tasks.Tasks } {
+    let signals = std.sys.Signals.open([.Int, .Term]) catch {
+        // Not worth failing the checks for.
+        std.sys.IoError { .. } => return urlchecker.cli.check_all(targets, o, trust),
+    }
+    defer { let _ = try std.sys.Signals.close(move signals) }
+    let done = std.sync.Atomic.new(false)
+    scope {
+        let work = fork {
+            defer done.store(true, .Release)
+            urlchecker.cli.check_all(targets, o, trust)
+        }
+        while !done.load(.Acquire) {
+            if (std.sys.Signals.wait(signals, .Some(10_000_000)) ?? .None) is .Some(_) {
+                std.tasks.scope_token().cancel()
+                break
+            }
+        }
+        match move work.join() { .Ok(r) => r, .Err(_) => [] }
     }
 }
 
@@ -220,10 +244,15 @@ priv fn check_repeatedly(s: Settings, state: std.sync.Shared<std.sync.Mutex<urlc
     let o = s.options()
     let due = std.sys.Clock.now()
     loop {
-        let results = urlchecker.cli.check_all(s.targets, o, trust)
+        let results = std.tasks.for_n_bounded(s.targets.len(), urlchecker.cli.MAX_PARALLEL, { i =>
+            let r = urlchecker.cli.check_one(s.targets[i], o, trust)
+            // At once: a slow target must not hold back the others.
+            if !std.tasks.scope_cancelled() { std.sync.Shared.with_mutex(state, { mut st => urlchecker.cli.record(mut st.store, r) }) }
+            r
+        })
         if std.tasks.scope_cancelled() { return }
         let _ = try std.sys.Stdio.write_out(std.bytes.of_str(urlchecker.cli.report(results, o)))
-        std.sync.Shared.with_mutex(state, { mut st => urlchecker.cli.record(mut st.store, results) })
+        std.sync.Shared.with_mutex(state, { mut st => urlchecker.cli.record_groups(mut st.store, results) })
         let now = std.sys.Clock.now()
         due = std.num.max(due + s.check_interval.to_u64(), now)
         if (try std.tasks.sleep(std.time.Duration { ns: (due - now).to_i64() })).is_err() { return }

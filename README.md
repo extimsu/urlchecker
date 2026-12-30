@@ -313,7 +313,7 @@ cosign verify-blob checksums.txt --bundle checksums.txt.sigstore.json \
   --certificate-oidc-issuer https://token.actions.githubusercontent.com
 ```
 
-Each archive also has an SPDX SBOM on the release page.
+The release page also has an SPDX SBOM, which lists the pinned dependencies.
 
 ## Reference
 
@@ -538,6 +538,7 @@ urlchecker is written in [Blood](https://github.com/anomalyco/blood). Versions u
 - **Duplicate targets:** a target can be listed only once, because two copies would write the same series. To ping one host with two payload sizes, use its name and its IP.
 - **Sockets:** there is one socket per ICMP target. That's fine for tens of targets; a shared socket would scale better to hundreds.
 - **`df=true`:** it is Linux only.
+- **Ports are numbers:** `host:22`, not `host:ssh`.
 - **Discovery:**
   - It checks one InternalIP per node: IPv4 on dual-stack nodes.
   - Discovery settings need a restart; reload covers only the files.

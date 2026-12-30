@@ -28,6 +28,14 @@ priv fn wants_open_metrics(accept: str) -> bool {
     false
 }
 
+priv fn accepts_gzip(accept: str) -> bool {
+    for part in accept.split(",") {
+        let p = std.text.lower(part.replace(" ", ""))
+        if p == "gzip" || p.starts_with("gzip;") && !(p.ends_with(";q=0") || p.ends_with(";q=0.0")) { return true }
+    }
+    false
+}
+
 pub layer Site(state: std.sync.Shared<std.sync.Mutex<urlchecker.exporter.State>>): http.App {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         b.add(.Get, "/", 0)?
@@ -43,7 +51,12 @@ pub layer Site(state: std.sync.Shared<std.sync.Mutex<urlchecker.exporter.State>>
             1 => {
                 let om = wants_open_metrics(req.header("Accept") ?? "")
                 let text = std.sync.Shared.with_mutex(state, { mut s => s.store.render(om) })
-                http.Response.ok(text).with_content_type(if om { OPEN_METRICS } else { TEXT })
+                let kind = if om { OPEN_METRICS } else { TEXT }
+                if accepts_gzip(req.header("Accept-Encoding") ?? "") {
+                    http.Response.bytes(200, std.compress.gzip.compress(std.bytes.of_str(text))).with_content_type(kind).with_header("Content-Encoding", "gzip")
+                } else {
+                    http.Response.ok(text).with_content_type(kind)
+                }
             },
             2 => http.Response.ok("ok\n"),
             3 => if std.sync.Shared.with_mutex(state, { mut s => s.ready }) { http.Response.ok("ok\n") } else { http.Response.text(503, "not ready\n") },
@@ -69,7 +82,7 @@ pub fn listen(port: i64) -> std.os.Fd needs { std.sys.Net } fails { urlchecker.E
 pub fn serve(listener: std.os.Fd, state: std.sync.Shared<std.sync.Mutex<urlchecker.exporter.State>>, stop: std.sync.Atomic<bool>)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { urlchecker.Error } {
     provide { Site(state) } {
-        http.serve_on(listener, http.ServeOptions { tick_ms: .Some(100), drain_ms: 5000 }, { _ms =>
+        http.serve_on(listener, http.ServeOptions { config: http.Config { read_progress_ms: 10_000 }, tick_ms: .Some(100), drain_ms: 5000 }, { _ms =>
             if stop.load(.Acquire) { http.TickAction.Stop } else { http.TickAction.Continue }
         }) catch {
             std.sys.IoError { kind, path } => fail urlchecker.net.failed("serve", std.sys.IoError { kind, path }),

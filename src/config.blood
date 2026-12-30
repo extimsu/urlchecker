@@ -62,8 +62,19 @@ priv fn yaml_options() -> yaml.Options {
 /// null keeps the default.
 priv struct Section { priv id: yaml.NodeId, priv at: str }
 
+
 priv fn child(doc: yaml.Doc, s: Section, key: str) -> Option<yaml.NodeId> {
-    let .Some(raw) = doc.get(s.id, key) else { return .None }
+    let found = doc.get(s.id, key)
+    if found is .None {
+        // Earlier versions took any case in JSON files; a key that differs only in case is no typo.
+        let cur = doc.first_child(s.id)
+        while cur is .Some(k) {
+            let .Some(v) = doc.next_child(s.id, k) else { break }
+            if (doc.as_str(k) ?? "").eq_ignore_ascii_case(key) { found = .Some(v) }
+            cur = doc.next_child(s.id, v)
+        }
+    }
+    let .Some(raw) = found else { return .None }
     let .Some(id) = doc.resolve(raw) else { return .None }
     if doc.is_null(id) { .None } else { .Some(id) }
 }
@@ -80,8 +91,13 @@ priv fn get_str(doc: yaml.Doc, s: Section, key: str, mut out: str) fails { urlch
 
 priv fn get_int(doc: yaml.Doc, s: Section, key: str, mut out: i64) fails { urlchecker.Error } {
     let .Some(id) = child(doc, s, key) else { return }
-    let .Some(v) = doc.as_i64(id) else { fail wrong(s, key, "a whole number") }
-    out = v
+    if doc.as_i64(id) is .Some(v) {
+        out = v
+        return
+    }
+    // YAML 1.1 allows 9_090.
+    let text = (doc.as_str(id) ?? "").replace("_", "")
+    out = std.num.parse_i64(text) catch { _ => fail wrong(s, key, "a whole number") }
 }
 
 priv fn get_bool(doc: yaml.Doc, s: Section, key: str, mut out: bool) fails { urlchecker.Error } {

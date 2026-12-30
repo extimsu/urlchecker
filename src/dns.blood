@@ -15,6 +15,10 @@ pub struct Conf {
     pub servers: Vec<str> = []
     pub search: Vec<str> = []
     pub ndots: u64 = 1
+    /// Seconds to wait for a server before asking the next one.
+    pub timeout: u64 = 5
+    /// Rounds over all servers.
+    pub attempts: u64 = 2
 }
 
 priv const CNAME: u16 = 5
@@ -39,9 +43,14 @@ priv fn parse_conf(text: str) -> Conf {
                 for i in 1..words.len() { if words[i] != "." { c.search.push(words[i].clone()) } }
             },
             "options" => for i in 1..words.len() {
-                if words[i].starts_with("ndots:") {
-                    let n = words[i].clone()
-                    c.ndots = std.num.min(std.num.parse_u64(n[6..n.len()].clone()) ?? 1, 15)
+                let word = words[i].clone()
+                let at = word.find(":") ?? continue
+                let n = std.num.parse_u64(word[at + 1..word.len()].clone()) ?? continue
+                match word[0..at] {
+                    "ndots" => c.ndots = std.num.min(n, 15),
+                    "timeout" => c.timeout = std.num.clamp(n, 1, 30),
+                    "attempts" => c.attempts = std.num.clamp(n, 1, 5),
+                    _ => {},
                 }
             },
             _ => {},
@@ -85,13 +94,18 @@ priv fn arpa(ip: std.sys.IpAddr) -> str {
     }
 }
 
-/// One question, recursion desired.
+/// The largest UDP reply asked for: it fits any path without fragments, so most answers need no TCP.
+priv const MAX_UDP: u16 = 1232
+
+/// One question, recursion desired, with an EDNS0 record that allows replies over 512 bytes.
 pub fn query(id: u16, name: str, rtype: u16) -> std.bytes.Bytes fails { urlchecker.Error } {
     let b = std.bytes.Bytes.new()
     b.push_u16_be(id)
     b.push_u16_be(0x0100)
     b.push_u16_be(1)
-    for _ in 0..3 { b.push_u16_be(0) }
+    b.push_u16_be(0)
+    b.push_u16_be(0)
+    b.push_u16_be(1)
     if name.len() > 253 { fail urlchecker.Error { msg: "lookup $name: name too long" } }
     for l in name.split(".") {
         if l.is_empty() || l.len() > 63 { fail urlchecker.Error { msg: "lookup $name: invalid name" } }
@@ -101,6 +115,12 @@ pub fn query(id: u16, name: str, rtype: u16) -> std.bytes.Bytes fails { urlcheck
     b.push_byte(0)
     b.push_u16_be(rtype)
     b.push_u16_be(1)
+    // OPT: the root name, type 41, the size as the class, no flags and no data.
+    b.push_byte(0)
+    b.push_u16_be(41)
+    b.push_u16_be(MAX_UDP)
+    b.push_u32_be(0)
+    b.push_u16_be(0)
     b
 }
 
@@ -272,12 +292,12 @@ priv fn ask(server: std.sys.SocketAddr, name: str, rtype: u16, deadline: u64) ->
     let want: u64 = 2
     while buf.len() < want {
         if urlchecker.net.recv(fd, mut buf, 65_537 - buf.len(), deadline)? == 0 {
-            fail urlchecker.Error { msg: "lookup $name on $server: connection closed" }
+            fail urlchecker.Error { msg: "connection closed" }
         }
         if buf.len() >= 2 { want = 2 + std.bytes.load_u16_be(buf.view_of(), 0).to_u64() }
     }
     match move parse_reply(buf.view_range(2, want), id, name, rtype) {
-        .Other | .Truncated => fail urlchecker.Error { msg: "lookup $name on $server: malformed reply" },
+        .Other | .Truncated => fail urlchecker.Error { msg: "malformed reply" },
         reply => reply,
     }
 }
@@ -292,24 +312,31 @@ pub fn lookup(servers: Vec<std.sys.SocketAddr>, conf: Conf, name: str, rtype: u1
     let empty = Answers {}
     let exists = false
     for full in candidates(name, conf) {
-        for i in 0..servers.len() {
+        let settled = false
+        // UDP loses packets: a server that did not answer is asked again in the next round.
+        for i in 0..servers.len() * conf.attempts {
+            if settled { break }
+            let server = servers[i % servers.len()]
             let now = std.sys.Clock.now()
-            if now >= deadline { fail urlchecker.net.timed_out("lookup $name on ${servers[i]}") }
+            if now >= deadline {
+                if err is .Some(e) { fail e.clone() }
+                fail urlchecker.net.timed_out("lookup $name on $server")
+            }
             // Leave time for the servers after this one.
-            let until = now + (deadline - now) / (servers.len() - i)
-            match move (try ask(servers[i], full, rtype, until)) {
+            let share = (deadline - now) / (servers.len() - i % servers.len())
+            match move (try ask(server, full, rtype, now + std.num.min(share, conf.timeout * 1_000_000_000))) {
                 .Ok(.Records { records, canonical }) => {
                     if !records.is_empty() { return Answers { records: move records, canonical: move canonical } }
                     exists = true
                     if empty.canonical.is_empty() && !canonical.eq_ignore_ascii_case("$full.") { empty.canonical = canonical }
-                    break
+                    settled = true
                 },
                 .Ok(.NoSuchHost) => {
-                    if err is .None { err = .Some(urlchecker.Error { msg: "lookup $name on ${servers[i]}: no such host" }) }
-                    break
+                    if err is .None { err = .Some(urlchecker.Error { msg: "lookup $name on $server: no such host" }) }
+                    settled = true
                 },
-                .Ok(_) => err = .Some(urlchecker.Error { msg: "lookup $name on ${servers[i]}: server misbehaving" }),
-                .Err(e) => err = .Some(urlchecker.Error { msg: "lookup $name on ${servers[i]}: ${e.msg}" }),
+                .Ok(_) => err = .Some(urlchecker.Error { msg: "lookup $name on $server: server misbehaving" }),
+                .Err(e) => err = .Some(urlchecker.Error { msg: "lookup $name on $server: ${e.msg}" }),
             }
         }
     }

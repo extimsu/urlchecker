@@ -10,7 +10,7 @@ priv fn reply(name: str, rtype: u16, flags: u16, records: Vec<Vec<u8>>) -> std.b
     b.push_u16_be(records.len().to_u16())
     b.push_u16_be(0)
     b.push_u16_be(0)
-    b.push_bytes(q.view_range(12, q.len()))
+    b.push_bytes(q.view_range(12, q.len() - 11))
     for r in records { b.push_bytes(r) }
     b
 }
@@ -109,4 +109,11 @@ test "names are checked and reversed" {
     assert (try query(1, std.text.repeat("a", 64), 1)).is_err()
     assert arpa(std.sys.IpAddr.parse("8.8.4.4")?) == "4.4.8.8.in-addr.arpa"
     assert arpa(std.sys.IpAddr.parse("2001:db8::1")?) == "1.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.8.b.d.0.1.0.0.2.ip6.arpa"
+}
+
+test "resolv.conf options" {
+    let c = parse_conf("nameserver 10.0.0.1\noptions timeout:1 attempts:9 ndots:2 rotate edns0\n")
+    assert c.timeout == 1 && c.attempts == 5 && c.ndots == 2
+    let d = parse_conf("options timeout:0 attempts:x\n")
+    assert d.timeout == 1 && d.attempts == 2 && d.ndots == 1
 }

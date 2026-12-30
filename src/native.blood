@@ -57,20 +57,23 @@ pub fn Roots.from_pem(pem: [u8]) -> Roots needs { C } fails { urlchecker.Error }
     Roots { h }
 }
 
-/// The machine's root set, minus the certificates it distrusts. `$SSL_CERT_FILE` replaces it.
+/// The machine's root set, minus the certificates it distrusts. `$SSL_CERT_FILE` replaces it, and
+/// the files in the directories of `$SSL_CERT_DIR` (separated by colons) are added.
 pub fn Roots.system() -> Roots needs { C, std.sys.TlsRoots, std.sys.Env, std.sys.Fs } fails { urlchecker.Error } {
     if std.sys.Env.var("SSL_CERT_FILE") is .Some(path) {
         if !path.is_empty() {
             let pem = std.sys.Fs.read(path) catch {
                 std.sys.IoError { kind, .. } => fail urlchecker.Error { msg: "SSL_CERT_FILE $path: $kind" },
             }
-            return Roots.from_pem(pem)?
+            let r = Roots.from_pem(pem)?
+            r.add_dirs()
+            return r
         }
     }
     let source = std.sys.TlsRoots.system_roots() catch {
         std.sys.IoError { kind, .. } => fail urlchecker.Error { msg: "system root certificates: $kind" },
     }
-    match source {
+    let r = match source {
         .Pem { bytes } => Roots.from_pem(bytes.view_of())?,
         .Der { certs, ca_only, denied } => {
             let .Some(h) = C.roots_new() else { fail no_memory() }
@@ -78,6 +81,18 @@ pub fn Roots.system() -> Roots needs { C, std.sys.TlsRoots, std.sys.Env, std.sys
             for c in denied { let _ = C.roots_add_der(h, c, 0, 1) }
             Roots { h }
         },
+    }
+    r.add_dirs()
+    r
+}
+
+/// Files that cannot be read or hold no certificate are skipped: such directories hold others too.
+priv fn Roots.add_dirs(r: Roots) needs { C, std.sys.Env, std.sys.Fs } {
+    for dir in (std.sys.Env.var("SSL_CERT_DIR") ?? "").split(":") {
+        if dir.is_empty() { continue }
+        for f in std.sys.Fs.list(dir.clone()) ?? [] {
+            let _ = C.roots_add_pem(r.h, std.sys.Fs.read("$dir/${f.name}") ?? [])
+        }
     }
 }
 

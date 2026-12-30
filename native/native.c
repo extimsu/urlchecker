@@ -245,6 +245,44 @@ int64_t uc_tls_not_after(const uc_tls *t) {
     return first;
 }
 
+/* Whether the leaf is for host. AWS-LC refuses two wildcard forms that Go accepts and internal
+ * CAs issue: a matched label with an underscore, and a wildcard right under the top level. */
+static int is_for(X509 *leaf, const char *host) {
+    if (is_ip(host)) return X509_check_ip_asc(leaf, host, 0) == 1;
+    size_t len = strlen(host);
+    if (len > 0 && host[len - 1] == '.') len--;
+    if (len == 0) return 0;
+    if (X509_check_host(leaf, host, len, X509_CHECK_FLAG_NEVER_CHECK_SUBJECT |
+                                             X509_CHECK_FLAG_NO_PARTIAL_WILDCARDS, NULL) == 1) return 1;
+    const char *dot = memchr(host, '.', len);
+    if (dot == NULL || dot == host) return 0;
+    size_t rest = len - (size_t)(dot - host); /* ".example.com" */
+    GENERAL_NAMES *names = X509_get_ext_d2i(leaf, NID_subject_alt_name, NULL, NULL);
+    int ok = 0;
+    for (size_t i = 0; !ok && names != NULL && i < sk_GENERAL_NAME_num(names); i++) {
+        const GENERAL_NAME *n = sk_GENERAL_NAME_value(names, i);
+        if (n->type != GEN_DNS) continue;
+        const char *p = (const char *)ASN1_STRING_get0_data(n->d.dNSName);
+        size_t plen = (size_t)ASN1_STRING_length(n->d.dNSName);
+        /* "*" and then exactly the rest of the host. A NUL in the name cannot match one in host. */
+        ok = plen == rest + 1 && rest > 1 && p[0] == '*' && OPENSSL_strncasecmp(p + 1, dot, rest) == 0;
+    }
+    GENERAL_NAMES_free(names);
+    return ok;
+}
+
+/* The name of the broken digest a certificate is signed with, or NULL. */
+static const char *weak_digest(const X509 *cert) {
+    int digest = NID_undef;
+    if (!OBJ_find_sigid_algs(X509_get_signature_nid(cert), &digest, NULL)) return NULL;
+    switch (digest) {
+        case NID_md4: return "MD4";
+        case NID_md5: return "MD5";
+        case NID_sha1: return "SHA-1";
+        default: return NULL;
+    }
+}
+
 /* Checks the server's chain against roots and its name against host. */
 int32_t uc_tls_verify(uc_tls *t, const uc_roots *roots, const uint8_t *host, size_t host_len) {
     char name[256];
@@ -266,16 +304,8 @@ int32_t uc_tls_verify(uc_tls *t, const uc_roots *roots, const uint8_t *host, siz
         goto done;
     }
     X509_VERIFY_PARAM *param = X509_STORE_CTX_get0_param(ctx);
-    X509_VERIFY_PARAM_set_hostflags(param, X509_CHECK_FLAG_NEVER_CHECK_SUBJECT |
-                                               X509_CHECK_FLAG_NO_PARTIAL_WILDCARDS);
     /* As in Go, any certificate in the root set is trusted, self-signed or not. */
     X509_VERIFY_PARAM_set_flags(param, X509_V_FLAG_PARTIAL_CHAIN);
-    int named = is_ip(name) ? X509_VERIFY_PARAM_set1_ip_asc(param, name)
-                            : X509_VERIFY_PARAM_set1_host(param, name, strlen(name));
-    if (named != 1) {
-        fail(t, "invalid host name");
-        goto done;
-    }
     if (X509_verify_cert(ctx) != 1) {
         int code = X509_STORE_CTX_get_error(ctx);
         /* Never let a failure without a code read as "ok". */
@@ -284,7 +314,24 @@ int32_t uc_tls_verify(uc_tls *t, const uc_roots *roots, const uint8_t *host, siz
         goto done;
     }
     STACK_OF(X509) *path = X509_STORE_CTX_get0_chain(ctx);
-    for (size_t i = 0; i < sk_X509_num(path); i++) {
+    size_t depth = sk_X509_num(path);
+    if (depth == 0) {
+        snprintf(t->err, sizeof t->err, "verification failed");
+        goto done;
+    }
+    if (!is_for(sk_X509_value(path, 0), name)) {
+        snprintf(t->err, sizeof t->err, "certificate hostname mismatch: not valid for %s", name);
+        goto done;
+    }
+    /* The last one is trusted for being in the root set, not for its signature. */
+    for (size_t i = 0; i + 1 < depth; i++) {
+        const char *weak = weak_digest(sk_X509_value(path, i));
+        if (weak != NULL) {
+            snprintf(t->err, sizeof t->err, "certificate signed with insecure algorithm %s", weak);
+            goto done;
+        }
+    }
+    for (size_t i = 0; i < depth; i++) {
         for (size_t j = 0; j < sk_X509_num(roots->denied); j++) {
             if (X509_cmp(sk_X509_value(path, i), sk_X509_value(roots->denied, j)) == 0) {
                 snprintf(t->err, sizeof t->err, "certificate is distrusted by the system");

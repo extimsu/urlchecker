@@ -17,6 +17,8 @@ stamp() {
 stamp VERSION "${VERSION:-dev}"
 stamp COMMIT "${COMMIT:-unknown}"
 stamp BUILD_DATE "${DATE:-unknown}"
+case "$(uname -m)" in x86_64) arch=amd64 ;; aarch64 | arm64) arch=arm64 ;; *) arch=$(uname -m) ;; esac
+stamp ARCH "$arch"
 stamp BLOOD "$(sed -n 's/^ *toolchain: "\(.*\)"$/\1/p' "$root/package.blood")"
 cd "$tmp"
 blood pkg fetch

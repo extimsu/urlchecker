@@ -25,6 +25,12 @@ before you upgrade.
 - A negative duration in a flag is refused at startup, as in the config file.
 - Log timestamps are in UTC.
 - `--workers` is capped at 1000.
+- Config files with YAML merge keys (`<<`) or more than one document are refused.
+- Ports must be numbers: `host:ssh` no longer works.
+- A PTR check asks the name server only, not `/etc/hosts`.
+- A redirect to a URL with a user name or password fails the check.
+- `SSL_CERT_FILE` and `SSL_CERT_DIR` work on macOS too.
+- The release has one SBOM instead of one per archive.
 - Error messages are worded differently.
 
 ### Removed

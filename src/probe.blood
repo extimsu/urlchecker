@@ -3,7 +3,7 @@ namespace urlchecker.probe
 
 /// How much of a body is read.
 priv const MAX_BODY: u64 = 1_048_576
-priv const MAX_HEAD: u64 = 65_536
+priv const MAX_HEAD: u64 = 1_048_576
 priv const MAX_REQUESTS: u64 = 10
 
 /// What an HTTP check saw. It is filled in as the check goes, so a check that fails half way still
@@ -268,23 +268,83 @@ priv fn bad_reply(why: str) -> urlchecker.Error { urlchecker.Error { msg: "malfo
 
 priv fn body_error(why: str) -> urlchecker.Error { urlchecker.Error { msg: "read body: $why" } }
 
+/// The head of an HTTP/1 response. Read more forgivingly than the http package does, because a
+/// server that every browser accepts is up: bare LF line ends, no reason phrase, odd header names.
+priv struct Head { priv status: u16, priv minor: u8, priv location: str = "", priv framing: http.BodyFraming, priv size: u64 }
+
+/// `.None` while the head is incomplete.
+priv fn parse_head(rx: [u8], head_only: bool) -> Option<Head> fails { urlchecker.Error } {
+    let end = head_end(rx)
+    if end == 0 { return .None }
+    let lines = std.text.from_utf8_lossy(rx[0..end]).split("\n")
+    let first = lines[0].trim().clone()
+    if first.len() < 12 || !(first.starts_with("HTTP/1.0 ") || first.starts_with("HTTP/1.1 ")) { fail bad_reply("no HTTP/1 status line") }
+    let status = std.num.parse_u16(first[9..12].clone()) ?? 0
+    if status < 100 || first.len() > 12 && first.byte(12) != ' ' { fail bad_reply("bad status code") }
+    let h = Head { status, minor: first.byte(7) - '0', framing: .UntilClose, size: end }
+    let chunked = false
+    let length: Option<u64> = .None
+    for i in 1..lines.len() {
+        if (try lines[i].split_once(":")) is .Ok(kv) {
+            let value = kv.after.trim().clone()
+            match std.text.lower(kv.before.clone()) {
+                "location" => if h.location.is_empty() { h.location = value },
+                "transfer-encoding" => {
+                    if !value.eq_ignore_ascii_case("chunked") { fail bad_reply("unsupported transfer encoding") }
+                    chunked = true
+                },
+                "content-length" => {
+                    // parse_u64 may take a sign; a length has digits only.
+                    for j in 0..value.len() { if !std.text.is_ascii_digit(value.byte(j)) { fail bad_reply("bad Content-Length") } }
+                    let n = std.num.parse_u64(value) catch { _ => fail bad_reply("bad Content-Length") }
+                    if length is .Some(before) { if before != n { fail bad_reply("two different Content-Length values") } }
+                    length = .Some(n)
+                },
+                _ => {},
+            }
+        }
+    }
+    if head_only || status < 200 || status == 204 || status == 304 {
+        h.framing = .Empty
+    } else if chunked {
+        h.framing = .Chunked
+    } else if length is .Some(n) {
+        h.framing = .Sized { len: n }
+    }
+    .Some(h)
+}
+
+/// Where the body starts: after the first empty line. 0 when there is none yet.
+priv fn head_end(rx: [u8]) -> u64 {
+    let from: u64 = 0
+    while from < rx.len {
+        let nl = std.bytes.find(rx, from, rx.len, b"\n")
+        if nl >= rx.len { return 0 }
+        if from > 0 && (nl == from || nl == from + 1 && rx[from] == '\r') { return nl + 1 }
+        from = nl + 1
+    }
+    0
+}
+
+/// Whether a request with this method and no body says so, as servers may demand.
+priv fn wants_length(method: str) -> bool { method == "POST" || method == "PUT" || method == "PATCH" }
+
 /// `extra` is more header lines, each with its line break.
 priv fn exchange_h1(w: Wire, url: http.Url, method: str, host: str, extra: str, mut info: HttpInfo, mut body: std.bytes.Bytes) -> Response
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, urlchecker.native.C } fails { urlchecker.Error } {
     let req = std.bytes.Bytes.new()
-    req.push_str("$method ${url.target} HTTP/1.1\r\nHost: $host\r\nUser-Agent: urlchecker\r\nConnection: close\r\n$extra\r\n")
+    let length = if wants_length(method) { "Content-Length: 0\r\n" } else { "" }
+    req.push_str("$method ${url.target} HTTP/1.1\r\nHost: $host\r\nUser-Agent: urlchecker\r\nConnection: close\r\n$length$extra\r\n")
     w.send(req)?
     let sent = std.sys.Clock.now()
     let rx = std.bytes.Bytes.new()
     let first: u64 = 0
     let head_only = method == "HEAD"
     let head = loop {
-        let end = std.bytes.find(rx.view_of(), 0, rx.len(), b"\r\n\r\n")
-        if end < rx.len() {
-            let h = http.parse_reply_head(rx.view_of(), head_only) catch { http.BadReply { at } => fail bad_reply("byte $at") }
+        if parse_head(rx.view_of(), head_only)? is .Some(h) {
             // 1xx responses come before the real one; 101 ends HTTP on this connection.
             if h.status >= 200 || h.status == 101 { break h }
-            rx.consume(end + 4)
+            rx.consume(h.size)
             continue
         }
         if rx.len() > MAX_HEAD { fail bad_reply("header too large") }
@@ -297,14 +357,8 @@ priv fn exchange_h1(w: Wire, url: http.Url, method: str, host: str, extra: str, 
     }
     info.status = head.status
     info.version = if head.minor == 0 { 1.0 } else { 1.1 }
-    let resp = Response {}
-    for line in head.headers.split("\r\n") {
-        if (try line.split_once(":")) is .Ok(kv) {
-            if resp.location is .None && kv.before.eq_ignore_ascii_case("location") { resp.location = .Some(kv.after.trim().clone()) }
-        }
-    }
-
-    rx.consume(head.body_start)
+    let resp = Response { location: .Some(head.location.clone()) }
+    rx.consume(head.size)
     let read = try read_h1_body(w, head.framing, mut rx, mut body)
     add_phase(mut info, "transfer", first)
     read?
@@ -351,12 +405,13 @@ priv fn read_h1_body(w: Wire, framing: http.BodyFraming, mut rx: std.bytes.Bytes
 priv fn exchange_h2(w: Wire, url: http.Url, method: str, host: str, mut info: HttpInfo, mut body: std.bytes.Bytes) -> Response
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, urlchecker.native.C } fails { urlchecker.Error } {
     let out = std.bytes.Bytes.new()
-    let h2 = http.H2Conn.open(.Client, http.H2Config { mode: .Streaming }, mut out)
+    let h2 = http.H2Conn.open(.Client, http.H2Config { mode: .Streaming, max_header_list: 1_048_576 }, mut out)
     let headers: Vec<http.H2Field> = [
         http.H2Field.new(":method", std.bytes.of_str(method)), http.H2Field.new(":scheme", "https"),
         http.H2Field.new(":authority", std.bytes.of_str(host)), http.H2Field.new(":path", std.bytes.of_str(url.target)),
         http.H2Field.new("user-agent", "urlchecker"),
     ]
+    if wants_length(method) { headers.push(http.H2Field.new("content-length", "0")) }
     let id = h2.open_stream(move headers, true, mut out) catch { http.H2Error { code, .. } => fail urlchecker.Error { msg: "http2: $code" } }
     w.send(out)?
     let sent = std.sys.Clock.now()
@@ -421,7 +476,16 @@ priv fn exchange_h2(w: Wire, url: http.Url, method: str, host: str, mut info: Ht
 /// on a status outside `t.status`, or a body that does not match `t.body`.
 priv fn http_check(t: urlchecker.target.Target, trust: Trust, start: u64, deadline: u64, mut info: HttpInfo) -> u64
     needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.Fs, urlchecker.native.C } fails { urlchecker.Error } {
-    let url = http.parse_url(t.url) catch { http.BadUrl { .. } => fail urlchecker.Error { msg: "invalid URL ${t.url}" } }
+    // The target is checked already. Taking it apart here, not with http.parse_url, sends what the
+    // user wrote: that parser refuses characters such as [ in a path.
+    let https = t.protocol == "https"
+    let after = t.url[(if https { 8 } else { 7 })..t.url.len()].clone()
+    let url = http.Url {
+        scheme: if https { .Https } else { .Http },
+        host: if t.host.contains(":") { "[${t.host}]" } else { t.host.clone() },
+        port: std.num.parse_u16(t.port) ?? 0,
+        target: after[(after.find("/") ?? 0)..after.len()].clone(),
+    }
     let method = if t.method.is_empty() { "GET" } else { t.method.clone() }
     let host = if t.host_header.is_empty() { authority(url) } else { t.host_header.clone() }
     let body = std.bytes.Bytes.new()
@@ -440,10 +504,10 @@ priv fn http_check(t: urlchecker.target.Target, trust: Trust, start: u64, deadli
         }
         let redirect = match info.status { 301 | 302 | 303 | 307 | 308 => true, _ => false }
         let .Some(loc) = resp.location else { break }
-        if !redirect || t.no_follow { break }
+        if !redirect || t.no_follow || loc.is_empty() { break }
         if requests >= MAX_REQUESTS { fail urlchecker.Error { msg: "stopped after $MAX_REQUESTS redirects" } }
         info.redirects += 1
-        let to = http.resolve_location(url, loc) catch { _ => fail urlchecker.Error { msg: "invalid redirect to \"$loc\"" } }
+        let to = http.resolve_location(url, urlchecker.target.escape(loc, loc)?) catch { _ => fail urlchecker.Error { msg: "invalid redirect to \"$loc\"" } }
         // A Host override belongs to the first site: keep it only for a redirect within it.
         if t.host_header.is_empty() || loc.contains("://") || loc.starts_with("//") { host = authority(to) }
         if info.status <= 303 && method != "HEAD" { method = "GET" }

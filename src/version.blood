@@ -4,10 +4,11 @@ namespace urlchecker.version
 pub const VERSION: str = "dev"
 pub const COMMIT: str = "unknown"
 pub const BUILD_DATE: str = "unknown"
+pub const ARCH: str = "unknown"
 
 pub const BLOOD: str = "unknown"
 
 pub fn text() -> str {
     let os = match std.os.target() { .Linux => "linux", .MacOs => "darwin", .Windows => "windows", .Wasm => "wasm" }
-    "Version: $VERSION\nGit Commit: $COMMIT\nBuild Date: $BUILD_DATE\nBlood Version: $BLOOD\nOS: $os\n"
+    "Version: $VERSION\nGit Commit: $COMMIT\nBuild Date: $BUILD_DATE\nBlood Version: $BLOOD\nOS / Arch: $os/$ARCH\n"
 }

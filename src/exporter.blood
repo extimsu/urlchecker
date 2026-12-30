@@ -272,6 +272,7 @@ priv fn ping_loop(st: std.sync.Shared<std.sync.Mutex<State>>, names: std.sync.Ch
                 }
                 pings[i].sent = 0
                 report(st, pings[i].id, "i/o timeout")
+                renew(mut pings[i], mut poller)
             }
             if now < pings[i].next_send {
                 wake = std.num.min(wake, pings[i].next_send)
@@ -289,7 +290,7 @@ priv fn ping_loop(st: std.sync.Shared<std.sync.Mutex<State>>, names: std.sync.Ch
             // Keep to the schedule, but do not catch up on requests missed while the host slept.
             pings[i].next_send = std.num.max(pings[i].next_send + o.ping_interval, now)
             if !missing {
-                send(st, mut pings[i])
+                if !send(st, mut pings[i]) { renew(mut pings[i], mut poller) }
                 sent = true
             }
         }
@@ -409,13 +410,36 @@ priv fn open_socket(addr: std.sys.SocketAddr, p: Ping, mut poller: std.sys.Polle
 
 priv fn series(p: Ping) -> str { urlchecker.store.icmp_key(p.t.metric_name(), p.sock[0].addr.ip().text()) }
 
-priv fn send(st: std.sync.Shared<std.sync.Mutex<State>>, mut p: Ping) needs { std.Log, std.sys.Net, std.sys.Clock } {
+priv fn send(st: std.sync.Shared<std.sync.Mutex<State>>, mut p: Ping) -> bool needs { std.Log, std.sys.Net, std.sys.Clock } {
     let key = series(p)
     std.sync.Shared.with_mutex(st, { mut s => if index_of(s, p.id) is .Some(_) { s.store.inc(.IcmpRequests, key) } })
     p.sent = std.sys.Clock.now()
     if (try p.sock[0].send()) is .Err(e) {
         p.sent = 0
         report(st, p.id, e.msg)
+        return false
+    }
+    true
+}
+
+/// Opens the socket again after a loss. A connected socket keeps the source address it started with,
+/// so it would stay silent for good once the host's own address changes.
+priv fn renew(mut p: Ping, mut poller: std.sys.Poller) needs { std.sys.Net, std.sys.Poll, std.sys.Random, urlchecker.native.C } {
+    // The old one goes first: both would register under one token.
+    if move (try p.sock.pop()) is .Ok(old) {
+        let addr = old.addr
+        let _ = try std.sys.Poll.deregister_fd(mut poller, old.sock.fd.borrow())
+        match move (try open_socket(addr, p, mut poller)) {
+            .Ok(fresh) => {
+                old.close()
+                p.sock.push(move fresh)
+            },
+            // No route right now, say. Keep the old one, and try again after the next loss.
+            .Err(_) => {
+                let _ = try std.sys.Poll.register_fd(mut poller, old.sock.fd.borrow(), std.sys.Token { raw: p.id }, std.sys.Interest.of(.Readable))
+                p.sock.push(move old)
+            },
+        }
     }
 }
 

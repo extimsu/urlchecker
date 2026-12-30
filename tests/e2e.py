@@ -7,6 +7,7 @@ Needs only the Python standard library and the openssl command. The ICMP and Kub
 Linux and root; elsewhere they are skipped.
 """
 import http.server
+import gzip
 import json
 import os
 import re
@@ -47,6 +48,8 @@ def make_certs():
         ("wrong", "DNS:other.test", ["-days", "30"]),
         ("expired", "DNS:localhost,IP:127.0.0.1", ["-not_before", "20200101000000Z", "-not_after", "20200201000000Z"]),
         ("client", "DNS:localhost,IP:127.0.0.1", ["-days", "30"]),
+        ("sha1", "DNS:localhost,IP:127.0.0.1", ["-days", "30", "-sha1"]),
+        ("wild", "DNS:*.test,DNS:*.a.test", ["-days", "30"]),
     ]:
         openssl("req", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes", "-subj", "/CN=localhost",
                 "-keyout", f"{name}.key", "-out", f"{name}.csr")
@@ -80,6 +83,8 @@ class Site(http.server.BaseHTTPRequestHandler):
             self.reply(200, b'{"database": "ok"}')
         elif p == "/500":
             self.reply(500, b"broken")
+        elif p == "/needslength":
+            self.reply(200 if self.headers.get("Content-Length") == "0" else 411)
         elif p == "/redirect":
             self.reply(302, Location="/ok")
         elif p == "/loop":
@@ -125,7 +130,7 @@ class Site(http.server.BaseHTTPRequestHandler):
         else:
             self.reply(404)
 
-    do_HEAD = do_POST = do_GET
+    do_HEAD = do_POST = do_PUT = do_PATCH = do_GET
 
 
 class Quiet(http.server.ThreadingHTTPServer):
@@ -139,12 +144,32 @@ def serve_http(cert=None, tls=None, handler=Site):
     srv = Quiet(("127.0.0.1", 0), handler)
     if cert:
         ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        if cert == "sha1":
+            ctx.set_ciphers("ALL:@SECLEVEL=0")  # OpenSSL would refuse to serve it
         ctx.load_cert_chain(f"{TMP}/{cert}.pem", f"{TMP}/{cert}.key")
         if tls:
             ctx.minimum_version = ctx.maximum_version = tls
         srv.socket = ctx.wrap_socket(srv.socket, server_side=True, do_handshake_on_connect=False)
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     return srv.server_address[1]
+
+
+def serve_raw(reply):
+    """Answers every connection with these bytes."""
+    srv = socket.create_server(("127.0.0.1", 0))
+
+    def loop():
+        while True:
+            c, _ = srv.accept()
+            try:
+                c.recv(65536)
+                c.sendall(reply)
+            except OSError:
+                pass
+            c.close()
+
+    threading.Thread(target=loop, daemon=True).start()
+    return srv.getsockname()[1]
 
 
 def serve_h2():
@@ -193,8 +218,13 @@ ZONE = {
     ("_s._tcp.x.test", "SRV"): [(33, struct.pack(">HHH", 1, 2, 443) + dns_name("s.x.test"))],
     ("1.0.0.10.in-addr.arpa", "PTR"): [(12, dns_name("x.test"))],
     ("big.test", "TXT"): [(16, b"\xc8" + b"y" * 200)] * 10,
+    ("medium.test", "TXT"): [(16, b"\xc8" + b"m" * 200)] * 4,  # over 512 bytes, under 1232
+    ("lossy.test", "A"): [(1, socket.inet_aton("10.0.0.3"))],
     ("empty.test", "A"): [],
 }
+
+
+LOST = set()
 
 
 def dns_answer(q, tcp):
@@ -211,7 +241,10 @@ def dns_answer(q, tcp):
             out += (owner[0] if owner else b"\xc0\x0c") + struct.pack(">HHIH", rtype, 1, 60, len(data)) + data
         return out
 
-    if name == "silent.test":
+    if name == "silent.test" or name == "medium.test" and tcp:
+        return None
+    if name == "lossy.test" and name not in LOST:  # the network drops the first question
+        LOST.add(name)
         return None
     if name == "fail.test":
         return reply(0x8182, [])
@@ -219,7 +252,8 @@ def dns_answer(q, tcp):
         return reply(0x8180, [(5, dns_name("x.test")), (1, socket.inet_aton("10.0.0.1"), dns_name("x.test"))][:2 if typ == "A" else 1])
     if (name, typ) in ZONE:
         out = reply(0x8180, ZONE[name, typ])
-        return out if tcp or len(out) <= 512 else reply(0x8380, [])
+        room = struct.unpack(">H", q[at + 8:at + 10])[0] if q[10:12] == b"\0\1" else 512  # EDNS0
+        return out if tcp or len(out) <= room else reply(0x8380, [])
     return reply(0x8180 if any(n == name for n, _ in ZONE) else 0x8183, [])
 
 
@@ -242,7 +276,8 @@ def serve_dns(port=0, host="127.0.0.1"):
             c, _ = tcp.accept()
             q = c.recv(4096)
             a = dns_answer(q[2:], True)
-            c.sendall(struct.pack(">H", len(a)) + a)
+            if a:
+                c.sendall(struct.pack(">H", len(a)) + a)
             c.close()
 
     for f in (udp_loop, tcp_loop):
@@ -428,6 +463,28 @@ def test_output():
     assert web["urls"][1]["state"] == "Failed" and web["urls"][1]["group"] == "web"
 
 
+def test_many_targets():
+    # Every result belongs to its own target, in order.
+    last = 51 if sys.platform == "linux" else 2  # only Linux answers on all of 127/8
+    anywhere = socket.create_server(("", 0), backlog=128)
+    port = anywhere.getsockname()[1]
+    urls = [f"127.0.0.{i}:{port}" for i in range(1, last)] + [f"127.0.0.1:{i}" for i in range(1, 30)]
+    code, out, _ = run("--retry-count", "0", "--json", "--url", ",".join(urls))
+    got = [json.loads(line) for line in out.splitlines()[:len(urls)] if line.startswith("{")]
+    assert code == 1 and [f"{r['address']}:{r['port']}" for r in got] == urls, out
+    assert all((r["state"] == "Success") == (r["port"] == str(port)) for r in got), out
+    anywhere.close()
+
+
+def test_interrupt():
+    p = subprocess.Popen([BIN, "--url", f"127.0.0.1:{TCP},http://127.0.0.1:{HTTP}/slow"], stdout=subprocess.PIPE, text=True)
+    time.sleep(0.7)
+    start = time.time()
+    p.send_signal(signal.SIGINT)
+    out, _ = p.communicate(timeout=10)
+    assert p.returncode == 1 and "🟢" in out and "😿" in out and time.time() - start < 1.5, (p.returncode, out)
+
+
 def test_retries():
     start = time.time()
     code, _, _ = run("--url", "127.0.0.1:1", "--retry-count", "2", "--retry-delay", "200ms")
@@ -444,6 +501,8 @@ def test_config():
     j = write("c.json", json.dumps({"urls": [f"127.0.0.1:{TCP}"], "retry_count": 0, "circuit_breaker_threshold": 3}))
     code, _, err = run("--config", j)
     assert code == 0 and "circuit_breaker_threshold" in err
+    for name, text in [("d.json", f'{{"URLs": ["127.0.0.1:{TCP}"], "Retry_Count": 0}}'), ("d.yaml", f"urls: ['127.0.0.1:{TCP}']\nmetrics_port: 9_091\n")]:
+        assert run("--config", write(name, text))[0] == 0, name
 
 
 def test_http():
@@ -477,6 +536,39 @@ def test_http():
     assert Site.seen == [("POST", "/redirect?a=1", f"127.0.0.1:{HTTP}", "urlchecker"), ("GET", "/ok", f"127.0.0.1:{HTTP}", "urlchecker")], Site.seen
 
 
+def test_http_forgiving():
+    ok = b"Content-Length: 2\r\n\r\nok"
+    for name, reply in {
+        "no reason": b"HTTP/1.1 200\r\n" + ok,
+        "bare LF": b"HTTP/1.1 200 OK\nContent-Length: 2\n\nok",
+        "both lengths": b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Length: 9\r\n\r\n2\r\nok\r\n0\r\n\r\n",
+        "same length twice": b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n" + ok,
+        "odd header name": b"HTTP/1.1 200 OK\r\nBad Name: x\r\n" + ok,
+        "200 KB of headers": b"HTTP/1.1 200 OK\r\n" + b"X: " + b"y" * 200_000 + b"\r\n" + ok,
+        "empty Location": b"HTTP/1.1 302 Found\r\nLocation:\r\n" + ok,
+    }.items():
+        out = check(f'http://127.0.0.1:{serve_raw(reply)}/ body="^ok$"')
+        assert "HTTP" in out, name
+    to = f"http://127.0.0.1:{HTTP}/a b".encode()
+    check(f"http://127.0.0.1:{serve_raw(b'HTTP/1.1 302 F' + bytes([13, 10]) + b'Location: ' + to + bytes([13, 10, 13, 10]))}/ status=404", pattern="HTTP 404")
+    for reply in (b"HTTP/1.1 2x0 OK\r\n" + ok, b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n" + ok, b"HTTP/1.1 200 OK\r\nContent-Length: +2\r\n\r\nok",
+                  b"HTTP/1.1 200 OK\r\nContent-Length: 99999999999999999999\r\n\r\nok", b"\n\n\n", b"HTTP/1.1\r\n\r\n"):
+        check(f"http://127.0.0.1:{serve_raw(reply)}/", False)
+
+
+def test_http_as_written():
+    base = f"http://127.0.0.1:{HTTP}"
+    for method in ("post", "put", "patch"):
+        check(f"{base}/needslength method={method}")
+    for path in ("/a[1]", "/ok?a=100%", "/ok?q=a|b^c"):
+        Site.seen.clear()
+        check(f"{base}{path} status=200-404", pattern=re.escape(f"{base}{path} "))
+        assert Site.seen[0][1] == path, Site.seen
+    check(f'{base}/ok body="{{\\"database\\""')
+    check(f'{base}/ok body="\\Q{{\\"database\\"\\E"')
+    check(f'{base}/ok body="[{{}}]\\S{{3,}}"')
+
+
 def test_https():
     check(f"https://localhost:{TLS['good']}/ok", pattern="HTTP 200")
     check(f"https://127.0.0.1:{TLS['good']}/ok")
@@ -485,6 +577,20 @@ def test_https():
     for name, why in [("expired", "expired"), ("wrong", "(?i)hostname|not localhost|valid for"), ("self", "(?i)self.signed|unknown authority"), ("client", "(?i)purpose|incompatible")]:
         check(f"https://localhost:{TLS[name]}/ok", False, why)
         check(f"https://localhost:{TLS[name]}/ok insecure=true", pattern="HTTP 200")
+    check(f"https://localhost:{TLS['sha1']}/ok", False, "(?i)insecure algorithm")
+    if sys.platform == "linux":
+        os.makedirs(f"{TMP}/cadir", exist_ok=True)
+        shutil.copy(f"{TMP}/ca.pem", f"{TMP}/cadir/")
+        code, out, _ = run("--url", f"https://localhost:{TLS['good']}/ok", env={"SSL_CERT_FILE": "", "SSL_CERT_DIR": f"/nonexistent:{TMP}/cadir"})
+        assert code == 0, out
+    # The expiry is exported even when the check fails for it.
+    urls = {n: f"https://localhost:{TLS[n]}/ok" for n in ("good", "expired")}
+    with Exporter("--url", ",".join(urls.values())) as e:
+        text = e.wait(rf'^urlchecker_current_status{{protocol="https",url="{urls["expired"]}"}} 0$')
+        text = e.wait(rf'^urlchecker_current_status{{protocol="https",url="{urls["good"]}"}} 1$')
+        for name, url in urls.items():
+            end = subprocess.run(["openssl", "x509", "-enddate", "-noout", "-in", f"{TMP}/{name}.pem"], capture_output=True, text=True).stdout
+            assert value(text, f'urlchecker_tls_cert_expiry_timestamp_seconds{{url="{url}"}}') == ssl.cert_time_to_seconds(end.strip().split("=")[1])
     check(f"https://127.0.0.1:{HTTP}/ok", False, "tls|TLS|HTTP response to HTTPS")
     # A certificate problem must not leak the request.
     Site.seen.clear()
@@ -517,6 +623,7 @@ def test_dns():
         (f"{s}/10.0.0.1 type=PTR", r"\[x\.test\.\]"),
         (f"{s}/alias.test type=CNAME", r"\[x\.test\.\]"),
         (f"{s}/alias.test", r"\[10\.0\.0\.1\]"),
+        (f"{s}/medium.test type=TXT", r"\[m{200}( m{200}){3}\]"),  # no TCP here
         (f"{s}/big.test type=TXT", r"\[y{200}( y{200}){9}\]"),  # truncated over UDP, so asked over TCP
     ]:
         check(target, pattern=answers)
@@ -544,6 +651,14 @@ def test_exporter():
         assert value(text, "urlchecker_config_last_reload_successful") == 1
         n = value(text, f'urlchecker_response_time_seconds_count{{protocol="tcp",url="{up}"}}')
         assert value(text, f'urlchecker_response_time_seconds_bucket{{protocol="tcp",url="{up}",le="+Inf"}}') == n
+        try:
+            e.get("/nope")
+            raise AssertionError("/nope did not answer 404")
+        except urllib.error.HTTPError as err:
+            assert err.code == 404
+        req = urllib.request.Request(f"http://127.0.0.1:{e.port}/metrics", headers={"Accept-Encoding": "gzip"})
+        with urllib.request.urlopen(req, timeout=5) as r:
+            assert r.headers["Content-Encoding"] == "gzip" and b"urlchecker_target_info" in gzip.decompress(r.read())
         assert e.get("/healthz") == "ok\n" and e.get("/readyz") == "ok\n" and "<h1>urlchecker</h1>" in e.get("/")
         om = e.get(Accept="application/openmetrics-text;version=1.0.0")
         assert om.endswith("# EOF\n") and 'le="1.0"' in om and "# TYPE urlchecker_discovery_errors counter" in om
@@ -602,6 +717,22 @@ def test_metrics_mode():
         text = e.wait(r'^urlchecker_retry_attempts_total{protocol="tcp",url="127.0.0.1:1"} [2-9]')
         assert value(text, f'urlchecker_current_status{{protocol="tcp",url="127.0.0.1:{TCP}"}}') == 1
     assert e.out.count("😿") >= 2
+    # A slow target does not hold back the others.
+    start = time.time()
+    with Exporter("--url", f"127.0.0.1:{TCP},http://127.0.0.1:{HTTP}/slow", mode="--metrics") as e:
+        e.wait(rf'^urlchecker_current_status{{protocol="tcp",url="127.0.0.1:{TCP}"}} 1$')
+        assert time.time() - start < 2
+
+
+def test_stalled_client():
+    with Exporter("--url", f"127.0.0.1:{TCP}") as e:
+        e.wait("urlchecker_total_checks")
+        with socket.create_connection(("127.0.0.1", e.port)) as c:
+            c.sendall(b"GET /metrics HT")
+            c.settimeout(14)
+            start = time.time()
+            c.recv(1000)
+            assert 8 < time.time() - start < 13
 
 
 def test_port_in_use():
@@ -629,8 +760,68 @@ def test_icmp():
     assert "nope.invalid" in e.err
 
 
+DISPOSABLE = ROOT_LINUX and (os.path.exists("/.dockerenv") or os.environ.get("CI"))
+
+
+def test_resolver_files():
+    if not DISPOSABLE:
+        return "skipped: edits files in /etc, so only in a container or CI"
+    files = {}
+    for path in ("/etc/hosts", "/etc/resolv.conf"):
+        with open(path) as f:
+            files[path] = f.read()
+    try:
+        with open("/etc/resolv.conf", "w") as f:
+            f.write("nameserver 127.0.0.1\noptions timeout:1 attempts:3\n")
+        check(f"dns://127.0.0.1:{DNS}/lossy.test", pattern=r"\[10\.0\.0\.3\]")
+        with open("/etc/hosts", "w") as f:
+            f.write(files["/etc/hosts"] + "\n127.0.0.1 one.test h_u.a.test deep.one.test\n")
+        check(f"https://one.test:{TLS['wild']}/ok")
+        check(f"https://h_u.a.test:{TLS['wild']}/ok")
+        check(f"https://deep.one.test:{TLS['wild']}/ok", False, "(?i)hostname|valid for")
+    finally:
+        for path, text in files.items():
+            with open(path, "w") as f:
+                f.write(text)
+
+
+def test_own_address_change():
+    """The host gets another address, as after a DHCP renewal: pings must go on."""
+    def sh(cmd):
+        return subprocess.run(cmd, shell=True, capture_output=True, text=True)
+
+    if not DISPOSABLE or sh("ip netns add uc-e2e").returncode:
+        return "skipped: needs root and network namespaces"
+    ns = "ip netns exec uc-e2e"
+    try:
+        setup = sh(f"ip link add uc0 type veth peer name uc1 netns uc-e2e && ip addr add 10.77.0.2/24 dev uc0 && ip link set uc0 up"
+                   f" && {ns} ip addr add 10.77.0.1/24 dev uc1 && {ns} ip link set uc1 up && {ns} ip link set lo up")
+        assert setup.returncode == 0, setup.stderr
+        out = sh(f"{ns} {BIN} --retry-count 0 --url 'icmp://10.77.0.2 size=1600 df=true'").stdout
+        assert "too long" in out, out  # refused by the kernel, so the option is set
+        out = sh(f"{ns} {BIN} --retry-count 0 --url 'icmp://10.77.0.2 size=1600'").stdout
+        assert "🟢" in out, out
+        p = subprocess.Popen(f"exec {ns} {BIN} --exporter --metrics-port 9099 --ping-interval 100ms --url icmp://10.77.0.2", shell=True)
+        try:
+            def replies(host):
+                with urllib.request.urlopen(f"http://{host}:9099/metrics", timeout=3) as r:
+                    return value(r.read().decode(), 'urlchecker_icmp_response_duration_seconds_count{host="10.77.0.2",ip="10.77.0.2"}')
+
+            time.sleep(1)
+            before = replies("10.77.0.1")
+            assert before >= 5
+            sh(f"{ns} ip addr del 10.77.0.1/24 dev uc1; {ns} ip addr add 10.77.0.3/24 dev uc1")
+            time.sleep(2)
+            assert replies("10.77.0.3") > before + 5, (before, replies("10.77.0.3"))
+        finally:
+            p.terminate()
+            p.wait(8)
+    finally:
+        sh("ip netns del uc-e2e; ip link del uc0")
+
+
 def test_icmp_address_change():
-    if not ROOT_LINUX or not (os.path.exists("/.dockerenv") or os.environ.get("CI")):
+    if not DISPOSABLE:
         return "skipped: edits /etc/hosts, so only in a container or CI"
     with open("/etc/hosts") as f:
         before = f.read()
@@ -685,13 +876,18 @@ def discovery_cases(sa):
         dst.write(src.read())
     with open(f"{sa}/token", "w") as f:
         f.write(Kube.token + "\n")
+    # The file and discovery name one target: the file's labels win while it lists it.
+    both = write("both.txt", '127.0.0.2:%d {from="file"}\n' % TCP)
     env = {"KUBERNETES_SERVICE_HOST": "127.0.0.1", "KUBERNETES_SERVICE_PORT": str(KUBE), "NODE_NAME": "self"}
-    with Exporter("--discover-nodes", f"icmp,tcp:{TCP}", "--discover-exclude-self", "--discovery-interval", "300ms",
+    with Exporter("--discover-nodes", f"icmp,tcp:{TCP}", "--discover-exclude-self", "--discovery-interval", "300ms", "--file", both, "--reload-interval", "200ms",
                   "--ping-interval", "100ms", "--check-interval", "300ms", env=env) as e:
         text = e.wait(r"^urlchecker_discovery_targets 4$")
         e.wait(rf'^urlchecker_current_status{{protocol="tcp",url="127.0.0.1:{TCP}"}} 1$')
         assert value(text, 'urlchecker_target_info{protocol="icmp",target="127.0.0.2",target_node="n2"}') == 1
         assert "127.0.0.9" not in text and "fd00" not in text
+        assert value(text, f'urlchecker_target_info{{from="file",protocol="tcp",target="127.0.0.2:{TCP}"}}') == 1
+        write("both.txt", f"127.0.0.1:{TCP}\n")
+        e.wait(rf'^urlchecker_target_info{{protocol="tcp",target="127.0.0.2:{TCP}",target_node="n2"}} 1$')
         assert any(re.search(r"limit=500", p) and re.search(r"continue=a%2Fb%2Bc%3D", p) for p in Kube.requests), Kube.requests
         # The token rotates: the next list must read the new one, and a denied list keeps the targets.
         Kube.token = "rotated"
@@ -713,7 +909,7 @@ if __name__ == "__main__":
     busy = socket.create_server(("::", 0), family=socket.AF_INET6, dualstack_ipv6=True)
     BUSY = busy.getsockname()[1]
     HTTP, DNS = serve_http(), serve_dns()
-    TLS = {n: serve_http(n) for n in ("good", "expired", "wrong", "self", "client")}
+    TLS = {n: serve_http(n) for n in ("good", "expired", "wrong", "self", "client", "sha1", "wild")}
     TLS["tls12"] = serve_http("good", ssl.TLSVersion.TLSv1_2)
     TLS["tls13"] = serve_http("good", ssl.TLSVersion.TLSv1_3)
     H2 = serve_h2()
@@ -726,6 +922,6 @@ if __name__ == "__main__":
             try:
                 note = case() or "ok"
             except (AssertionError, subprocess.TimeoutExpired) as err:
-                note, failed = f"FAILED: {err}", failed + 1
+                note, failed = f"FAILED: {str(err)[:1500]}", failed + 1
             print(f"{name[5:]:28} {time.time() - start:5.1f}s  {note}", flush=True)
     sys.exit(1 if failed else 0)

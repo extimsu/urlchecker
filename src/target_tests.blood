@@ -148,3 +148,13 @@ test "no line makes the parser trap" (seed: u64, mut t: std.Tape) {
         assert same
     }
 }
+
+test "patterns in Go's syntax" {
+    let yes = [
+        (r#"{"status""#, r#"{"status":1}"#), (r"a{2}b{1,}c{0,3}", "aabb"), (r"^\Qa.b{1}\E$", "a.b{1}"), (r"x{,3}", "x{,3}"), (r"}", "}"),
+        (r"[{}]{2}", "{}"), (r"[]a]", "]"), (r"[[:digit:]]{3}", "123"), (r"\{\d+\}", "{42}"), (r"\x{41}", "A"), (r"\Q[", "["), (r"^é{2}$", "éé"),
+    ]
+    for c in yes { assert compile(c.0)?.is_match_bytes_at(std.bytes.of_str(c.1), 0) }
+    assert !compile(r"^\Qa.b\E$")?.is_match_bytes_at("axb", 0)
+    for bad in ["(", "[a", r"\"] { assert (try compile(bad)).is_err() }
+}
