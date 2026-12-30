@@ -71,7 +71,14 @@ pub fn Roots.system() -> Roots needs { C, std.sys.TlsRoots, std.sys.Env, std.sys
         }
     }
     let source = std.sys.TlsRoots.system_roots() catch {
-        std.sys.IoError { kind, .. } => fail urlchecker.Error { msg: "system root certificates: $kind" },
+        std.sys.IoError { kind, .. } => {
+            if (std.sys.Env.var("SSL_CERT_DIR") ?? "").is_empty() { fail urlchecker.Error { msg: "system root certificates: $kind" } }
+            // A machine without a bundle may still have a directory.
+            let .Some(h) = C.roots_new() else { fail no_memory() }
+            let r = Roots { h }
+            r.add_dirs()
+            return r
+        },
     }
     let r = match source {
         .Pem { bytes } => Roots.from_pem(bytes.view_of())?,

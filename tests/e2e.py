@@ -46,7 +46,7 @@ def make_certs():
     for name, san, dates in [
         ("good", "DNS:localhost,IP:127.0.0.1", ["-days", "30"]),
         ("wrong", "DNS:other.test", ["-days", "30"]),
-        ("expired", "DNS:localhost,IP:127.0.0.1", ["-not_before", "20200101000000Z", "-not_after", "20200201000000Z"]),
+        ("expired", "DNS:localhost,IP:127.0.0.1", ["-startdate", "20200101000000Z", "-enddate", "20200201000000Z"]),
         ("client", "DNS:localhost,IP:127.0.0.1", ["-days", "30"]),
         ("sha1", "DNS:localhost,IP:127.0.0.1", ["-days", "30", "-sha1"]),
         ("wild", "DNS:*.test,DNS:*.a.test", ["-days", "30"]),
@@ -56,6 +56,14 @@ def make_certs():
         eku = "clientAuth" if name == "client" else "serverAuth"
         with open(f"{TMP}/{name}.ext", "w") as f:
             f.write(f"subjectAltName={san}\nextendedKeyUsage={eku}\n")
+        if name == "expired":
+            # Only "ca" sets a start date in every OpenSSL version.
+            open(f"{TMP}/index.txt", "w").close()
+            write("ca.cnf", f"[ca]\ndefault_ca=c\n[c]\ndatabase={TMP}/index.txt\nnew_certs_dir={TMP}\nrand_serial=yes\n"
+                            "default_md=sha256\npolicy=p\n[p]\ncommonName=supplied\n")
+            openssl("ca", "-batch", "-notext", "-config", "ca.cnf", "-in", f"{name}.csr", "-cert", "ca.pem", "-keyfile", "ca.key",
+                    "-extfile", f"{name}.ext", "-out", f"{name}.pem", *dates)
+            continue
         openssl("x509", "-req", "-in", f"{name}.csr", "-CA", "ca.pem", "-CAkey", "ca.key", "-CAcreateserial",
                 "-extfile", f"{name}.ext", "-out", f"{name}.pem", *dates)
 
@@ -258,10 +266,15 @@ def dns_answer(q, tcp):
 
 
 def serve_dns(port=0, host="127.0.0.1"):
-    udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    udp.bind((host, port))
+    while True:  # until one port is free for both
+        udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        udp.bind((host, port))
+        try:
+            tcp = socket.create_server((host, udp.getsockname()[1]))
+            break
+        except OSError:
+            udp.close()
     port = udp.getsockname()[1]
-    tcp = socket.create_server((host, port))
 
     def udp_loop():
         while True:
@@ -468,7 +481,7 @@ def test_many_targets():
     last = 51 if sys.platform == "linux" else 2  # only Linux answers on all of 127/8
     anywhere = socket.create_server(("", 0), backlog=128)
     port = anywhere.getsockname()[1]
-    urls = [f"127.0.0.{i}:{port}" for i in range(1, last)] + [f"127.0.0.1:{i}" for i in range(1, 30)]
+    urls = [f"127.0.0.{i}:{port}" for i in range(1, last)] + [f"127.0.0.1:{p}" for p in {free_port() for _ in range(29)} - {port}]
     code, out, _ = run("--retry-count", "0", "--json", "--url", ",".join(urls))
     got = [json.loads(line) for line in out.splitlines()[:len(urls)] if line.startswith("{")]
     assert code == 1 and [f"{r['address']}:{r['port']}" for r in got] == urls, out
@@ -606,6 +619,8 @@ def test_http2():
 
 
 def test_system_roots():
+    if sys.platform == "linux" and not os.path.exists("/etc/ssl/certs/ca-certificates.crt"):
+        return "skipped: this machine has no root certificates"
     # The machine's own roots load, and do not vouch for the test CA.
     code, out, _ = run("--retry-count", "0", "--url", f"https://localhost:{TLS['good']}/ok", env={"SSL_CERT_FILE": ""})
     assert code == 1 and re.search("(?i)unknown authority|not trusted|issuer", out), out
@@ -852,8 +867,10 @@ def test_unprivileged_icmp():
         return "skipped: no ping_group_range"
     if not lo <= 65534 <= hi:
         return "skipped: ping_group_range excludes nogroup"
+    # A copy: that user may not reach the build directory.
     os.chmod(TMP, 0o755)
-    p = subprocess.run([BIN, "--retry-count", "0", "--url", "icmp://127.0.0.1,icmp://::1"], capture_output=True, text=True,
+    copy = shutil.copy(BIN, f"{TMP}/urlchecker")
+    p = subprocess.run([copy, "--retry-count", "0", "--url", "icmp://127.0.0.1,icmp://::1"], capture_output=True, text=True,
                        user=65534, group=65534, extra_groups=[], timeout=20)
     assert p.returncode == 0, p.stdout + p.stderr
 
@@ -921,7 +938,7 @@ if __name__ == "__main__":
             start = time.time()
             try:
                 note = case() or "ok"
-            except (AssertionError, subprocess.TimeoutExpired) as err:
-                note, failed = f"FAILED: {str(err)[:1500]}", failed + 1
+            except Exception as err:
+                note, failed = f"FAILED: {type(err).__name__}: {str(err)[:1500]}", failed + 1
             print(f"{name[5:]:28} {time.time() - start:5.1f}s  {note}", flush=True)
     sys.exit(1 if failed else 0)
