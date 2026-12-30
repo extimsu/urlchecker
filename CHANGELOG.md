@@ -7,6 +7,12 @@ its changes are in `charts/urlchecker/Chart.yaml` (`artifacthub.io/changes`).
 
 ## [Unreleased]
 
+### Added
+
+- A setup for monitoring virtual machines in `contrib/vm`: systemd units, a
+  script that lists the servers of Hetzner Cloud projects, and Prometheus alert
+  rules. The guide is `docs/monitor-vms.md`.
+
 ### Changed
 
 - `workers` in the config file may be up to 1000, like `--workers`. The limit was 100.

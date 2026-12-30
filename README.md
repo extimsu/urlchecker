@@ -10,6 +10,7 @@ Contents:
 - [How-to guides](#how-to-guides): recipes for common jobs.
 - [Reference](#reference): target syntax, options, flags, config file, endpoints and metrics.
 - [Explanation](#explanation): how the checks work and what they do not tell you.
+- [Monitor virtual machines](docs/monitor-vms.md): a systemd service that checks every Hetzner Cloud VM.
 - [Architecture](docs/architecture.md): how the program works inside, with diagrams.
 - [Helm chart](charts/urlchecker/README.md): every value of the Kubernetes chart.
 - [Changelog](CHANGELOG.md).
@@ -232,6 +233,12 @@ docker run -d --name urlchecker -p 9090:9090 \
 ```
 
 `docker.io/extim/urlchecker` has the same images.
+
+### Run the exporter as a systemd service
+
+[`contrib/vm/urlchecker.service`](contrib/vm/urlchecker.service) runs the exporter as an unprivileged user that may open ICMP sockets. It reads `/etc/urlchecker/targets.txt`.
+
+[Monitor virtual machines on Hetzner Cloud](docs/monitor-vms.md) is the full guide: it fills that file from the Hetzner API and adds alert rules.
 
 ### Deploy on Kubernetes with the Helm chart
 
@@ -571,7 +578,7 @@ urlchecker is written in [Blood](https://github.com/anomalyco/blood). Versions u
 - **Workers:** each one is a thread, so `--workers` is capped at 1000.
 - **DNS on macOS:** the system resolver can't be interrupted, so a check can outlast its timeout while a name server is silent. On Linux the timeout holds.
 - **Duplicate targets:** a target can be listed only once, because two copies would write the same series. To ping one host with two payload sizes, use its name and its IP.
-- **Sockets:** there is one socket per ICMP target. That's fine for tens of targets; a shared socket would scale better to hundreds.
+- **Sockets:** there is one socket per ICMP target. In a test with local addresses, 3000 targets worked with half a CPU core and 30 MB of memory. Raise the open-file limit (`ulimit -n`) above the number of targets, or the rest cannot be checked.
 - **`df=true`:** it is Linux only.
 - **Ports are numbers:** `host:22`, not `host:ssh`.
 - **Discovery:**

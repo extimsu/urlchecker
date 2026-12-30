@@ -1,0 +1,76 @@
+# Prometheus alert rules for VMs checked by urlchecker. The scrape job must be named "urlchecker".
+# The joins add the labels vm and location from urlchecker_target_info.
+groups:
+  - name: urlchecker-vm
+    rules:
+      - alert: VMUnreachable
+        expr: |
+          (
+            rate(urlchecker_icmp_response_duration_seconds_count{job="urlchecker"}[2m]) == 0
+            and rate(urlchecker_icmp_requests_total{job="urlchecker"}[2m]) > 0
+          )
+          * on (instance, host) group_left (vm, location)
+            label_replace(urlchecker_target_info{job="urlchecker", protocol="icmp"}, "host", "$1", "target", "(.*)")
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: "VM {{ $labels.vm }} does not answer ping"
+          description: "{{ $labels.vm }} ({{ $labels.host }}, {{ $labels.location }}) has answered no ping from {{ $labels.instance }} for at least 2 minutes."
+
+      - alert: VMPacketLoss
+        expr: |
+          (
+            1 - rate(urlchecker_icmp_response_duration_seconds_count{job="urlchecker"}[5m])
+              / (rate(urlchecker_icmp_requests_total{job="urlchecker"}[5m]) > 0)
+          )
+          * on (instance, host) group_left (vm, location)
+            label_replace(urlchecker_target_info{job="urlchecker", protocol="icmp"}, "host", "$1", "target", "(.*)")
+          > 0.05 < 1
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Packet loss to VM {{ $labels.vm }}"
+          description: "{{ $value | humanizePercentage }} of pings to {{ $labels.vm }} ({{ $labels.host }}, {{ $labels.location }}) got no reply over 5 minutes."
+
+      - alert: VMPortDown
+        expr: |
+          (urlchecker_current_status{job="urlchecker", protocol="tcp"} == 0)
+          * on (instance, url) group_left (vm, location)
+            label_replace(urlchecker_target_info{job="urlchecker", protocol="tcp"}, "url", "$1", "target", "(.*)")
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Port check of VM {{ $labels.vm }} fails"
+          description: "{{ $labels.instance }} cannot connect to {{ $labels.url }} on {{ $labels.vm }} ({{ $labels.location }})."
+
+      # No ping is sent when the socket cannot be opened: no route, or too many open files.
+      - alert: VMNotChecked
+        expr: |
+          label_replace(urlchecker_target_info{job="urlchecker", protocol="icmp"}, "host", "$1", "target", "(.*)")
+            unless on (instance, host) urlchecker_icmp_requests_total{job="urlchecker"}
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "VM {{ $labels.vm }} is not being pinged"
+          description: "{{ $labels.instance }} cannot ping {{ $labels.host }}. The log says why."
+
+      - alert: UrlcheckerDown
+        expr: up{job="urlchecker"} == 0 or absent(up{job="urlchecker"})
+        for: 3m
+        labels:
+          severity: critical
+        annotations:
+          summary: "urlchecker is down: no VM is being checked"
+
+      - alert: UrlcheckerReloadFailed
+        expr: urlchecker_config_last_reload_successful{job="urlchecker"} == 0
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "urlchecker on {{ $labels.instance }} cannot load its target file"
+          description: "It keeps checking the previous targets. The log names the bad line."

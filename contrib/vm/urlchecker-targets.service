@@ -1,0 +1,18 @@
+[Unit]
+Description=Update the urlchecker targets from Hetzner Cloud
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+# HCLOUD_TOKEN=...
+EnvironmentFile=/etc/urlchecker/hcloud.env
+ExecStart=/usr/local/bin/hetzner-targets.py --tcp 22 /etc/urlchecker/targets.txt
+
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+ProtectSystem=strict
+ReadWritePaths=/etc/urlchecker
+ProtectHome=yes
+PrivateDevices=yes
+PrivateTmp=yes
