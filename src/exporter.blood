@@ -1,0 +1,443 @@
+/// Runs the checks continuously for Prometheus. TCP, UDP, HTTP and DNS targets go through a worker
+/// pool every check interval. ICMP targets are pinged every ping interval, smokeping_prober style.
+///
+/// The exporter never retries a failed check: a retry would hide the packet loss and flapping it
+/// is there to measure.
+namespace urlchecker.exporter
+
+/// Nanoseconds.
+pub struct Options {
+    pub workers: u64
+    /// Between checks of one target.
+    pub check_interval: u64
+    /// Between echo requests to one ICMP target. It also caps the wait for a reply.
+    pub ping_interval: u64
+    pub timeout: u64
+    /// How often a host name is resolved again.
+    pub resolve_interval: u64
+}
+
+/// One target and its state.
+priv struct Entry {
+    priv id: u64
+    priv t: urlchecker.target.Target
+    /// A check is queued or running.
+    priv busy: bool = false
+    priv checked: bool = false
+    priv up: bool = false
+}
+
+/// Everything the tasks and /metrics share, behind one lock.
+/// ponytail: one lock, held while /metrics is rendered; split it if a scrape of many thousands of
+/// targets ever delays the checks.
+pub struct State {
+    pub store: urlchecker.store.Store
+    pub ready: bool = false
+    priv entries: Vec<Entry> = []
+    priv next_id: u64 = 0
+    /// Goes up when the targets change.
+    priv version: u64 = 0
+    /// From the files, and from discovery.
+    priv listed: Vec<urlchecker.target.Target> = []
+    priv discovered: Vec<urlchecker.target.Target> = []
+    /// Answers for the pinger: the target's id with its address or why there is none.
+    priv resolved: Vec<(u64, Result<std.sys.SocketAddr, urlchecker.Error>)> = []
+}
+
+pub fn new_state() -> std.sync.Shared<std.sync.Mutex<State>> { std.sync.Shared.new_mutex(State { store: urlchecker.store.Store.new() }) }
+
+priv fn index_of(st: State, id: u64) -> Option<u64> {
+    for i in 0..st.entries.len() { if st.entries[i].id == id { return .Some(i) } }
+    .None
+}
+
+/// Replaces the targets from the files.
+pub fn set_listed(st: std.sync.Shared<std.sync.Mutex<State>>, targets: Vec<urlchecker.target.Target>) needs { std.Log } {
+    std.sync.Shared.with_mutex(st, { mut s =>
+        s.listed = targets.clone()
+        apply(mut s)
+    })
+}
+
+/// Replaces the targets from discovery.
+pub fn set_discovered(st: std.sync.Shared<std.sync.Mutex<State>>, targets: Vec<urlchecker.target.Target>) needs { std.Log } {
+    std.sync.Shared.with_mutex(st, { mut s =>
+        s.discovered = targets.clone()
+        apply(mut s)
+        s.store.set(.DiscoveryTargets, "", targets.len().to_f64())
+    })
+}
+
+/// Makes the entries match the target lists. An unchanged target keeps its state; a removed one
+/// loses its series. A discovered target that a file lists too is skipped: the file wins.
+priv fn apply(mut s: State) needs { std.Log } {
+    let next: Map<str, urlchecker.target.Target> = Map.new()
+    for t in s.listed { next.insert(t.key(), t.clone()) }
+    for t in s.discovered { if !next.contains(t.key()) { next.insert(t.key(), t.clone()) } }
+
+    let groups: Set<str> = Set.new()
+    let kept: Vec<Entry> = []
+    let have: Set<str> = Set.new()
+    for e in s.entries {
+        let key = e.t.key()
+        if next.lookup(key) is .Some(t) {
+            if t == e.t {
+                let _ = have.insert(key)
+                kept.push(e.clone())
+                continue
+            }
+        }
+        s.store.forget(e.t)
+        let _ = groups.insert(e.t.group.clone())
+        std.Log.info("target removed", [.Str("target", key)])
+    }
+    s.entries = kept
+    for t in next.values() {
+        let key = t.key()
+        if have.contains(key) { continue }
+        s.next_id += 1
+        s.entries.push(Entry { id: s.next_id, t: t.clone() })
+        let _ = groups.insert(t.group.clone())
+        std.Log.debug("target added", [.Str("target", key), .Str("group", t.group)])
+    }
+    s.version += 1
+    for g in groups.items_view() { update_group(mut s, g) }
+    let all: Vec<urlchecker.target.Target> = []
+    for e in s.entries { all.push(e.t.clone()) }
+    s.store.target_info(all)
+}
+
+/// A group is healthy when every target in it is up.
+priv fn update_group(mut s: State, group: str) {
+    if group.is_empty() { return }
+    let total: u64 = 0
+    let healthy: u64 = 0
+    for e in s.entries {
+        if e.t.group != group { continue }
+        total += 1
+        if e.checked && e.up { healthy += 1 }
+    }
+    s.store.group(group, total, healthy)
+}
+
+/// Records whether a target is up, logs a change and updates its group.
+priv fn set_state(mut s: State, i: u64, error: str) needs { std.Log } {
+    let up = error.is_empty()
+    let first = !s.entries[i].checked
+    if !first && s.entries[i].up == up { return }
+    s.entries[i].checked = true
+    s.entries[i].up = up
+    let key = s.entries[i].t.key()
+    if !up {
+        std.Log.warn("target down", [.Str("target", key), .Str("error", error)])
+    } else if !first {
+        std.Log.info("target up", [.Str("target", key)])
+    }
+    let group = s.entries[i].t.group.clone()
+    update_group(mut s, group)
+}
+
+/// Runs the checks until the scope is cancelled.
+pub fn run(st: std.sync.Shared<std.sync.Mutex<State>>, o: Options, trust: urlchecker.probe.Trust)
+    needs { std.tasks.Tasks, std.Log, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.Fs, urlchecker.native.C } {
+    let jobs: std.sync.Channel<u64> = std.sync.Channel.unbounded()
+    let names: std.sync.Channel<u64> = std.sync.Channel.unbounded()
+    std.sync.Shared.with_mutex(st, { mut s => s.ready = true })
+    std.Log.info("exporter started", [
+        .Uint("targets", std.sync.Shared.with_mutex(st, { mut s => s.entries.len() })), .Uint("workers", o.workers),
+        .Str("check_interval", urlchecker.duration.format(o.check_interval.to_i64())),
+        .Str("ping_interval", urlchecker.duration.format(o.ping_interval.to_i64())),
+    ])
+    scope {
+        let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
+        for _ in 0..o.workers { tasks.push(fork { while (try jobs.recv()) is .Ok(id) { check(st, id, o.timeout, trust) } }) }
+        // Several, so that one name that does not resolve holds up few others.
+        for _ in 0..4 { tasks.push(fork { while (try names.recv()) is .Ok(id) { resolve_one(st, id) } }) }
+        tasks.push(fork { ping_loop(st, names, o) })
+        schedule(st, jobs, o.check_interval)
+        std.sync.Shared.with_mutex(st, { mut s => s.ready = false })
+        std.sync.Channel.close(jobs)
+        std.sync.Channel.close(names)
+        tasks.drain_with({ move t => { let _ = t.join() } })
+    }
+    std.sync.Channel.release(move jobs)
+    std.sync.Channel.release(move names)
+}
+
+/// Queues every idle target each interval, and new targets right away. A target whose last check
+/// is still running is skipped, so a slow target cannot pile up checks.
+priv fn schedule(st: std.sync.Shared<std.sync.Mutex<State>>, jobs: std.sync.Channel<u64>, interval: u64) needs { std.tasks.Tasks, std.sys.Clock } {
+    let due = std.sys.Clock.now()
+    let seen: u64 = 0
+    loop {
+        let now = std.sys.Clock.now()
+        let tick = now >= due
+        if tick { due = std.num.max(due + interval, now) }
+        let ids: Vec<u64> = std.sync.Shared.with_mutex(st, { mut s =>
+            let out: Vec<u64> = []
+            if tick || s.version != seen {
+                seen = s.version
+                for i in 0..s.entries.len() {
+                    if s.entries[i].t.protocol == "icmp" || s.entries[i].busy || (!tick && s.entries[i].checked) { continue }
+                    s.entries[i].busy = true
+                    out.push(s.entries[i].id)
+                }
+            }
+            out
+        })
+        for id in ids { let _ = jobs.try_send(id) }
+        let left = due - std.num.min(due, std.sys.Clock.now())
+        // Wake often enough to notice new targets.
+        let wait = std.num.max(std.num.min(left, 100_000_000), 1_000_000)
+        if (try std.tasks.sleep(std.time.Duration { ns: wait.to_i64() })).is_err() { return }
+    }
+}
+
+priv fn check(st: std.sync.Shared<std.sync.Mutex<State>>, id: u64, timeout: u64, trust: urlchecker.probe.Trust)
+    needs { std.tasks.Tasks, std.Log, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.Fs, urlchecker.native.C } {
+    let target: Option<urlchecker.target.Target> = std.sync.Shared.with_mutex(st, { mut s =>
+        if index_of(s, id) is .Some(i) { .Some(s.entries[i].t.clone()) } else { .None }
+    })
+    let .Some(t) = target else { return }
+    let r = urlchecker.probe.check(t, timeout.to_i64(), trust)
+    // Shutting down: the failure is ours, not the target's.
+    if std.tasks.scope_cancelled() { return }
+    std.sync.Shared.with_mutex(st, { mut s =>
+        // Removed while checking: do not bring its series back.
+        if index_of(s, id) is .Some(i) {
+            s.entries[i].busy = false
+            s.store.record(t, r, urlchecker.probe.seconds(r.duration_ns))
+            set_state(mut s, i, r.error)
+        }
+    })
+}
+
+priv fn resolve_one(st: std.sync.Shared<std.sync.Mutex<State>>, id: u64)
+    needs { std.tasks.Tasks, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let target: Option<urlchecker.target.Target> = std.sync.Shared.with_mutex(st, { mut s =>
+        if index_of(s, id) is .Some(i) { .Some(s.entries[i].t.clone()) } else { .None }
+    })
+    let .Some(t) = target else { return }
+    let r = try urlchecker.icmp.resolve(t.host, t.ip_version, std.sys.Clock.now() + 10_000_000_000)
+    std.sync.Shared.with_mutex(st, { mut s => s.resolved.push((id, r)) })
+}
+
+/// The pinger's side of one ICMP target.
+priv linear struct Ping {
+    priv id: u64
+    priv t: urlchecker.target.Target
+    priv timeout: u64
+    priv sock: Vec<urlchecker.icmp.Pinger>
+    priv next_send: u64
+    /// When the request in flight was sent; 0 when there is none.
+    priv sent: u64 = 0
+    priv resolved: u64 = 0
+    priv resolving: bool = false
+}
+
+priv fn Ping.close(move p: Ping) needs { std.sys.Net } {
+    let Ping { sock, .. } = p
+    sock.drain_with({ move s => s.close() })
+}
+
+/// Pings every ICMP target from one task: sockets are polled together, so a silent target costs
+/// nothing but its socket.
+priv fn ping_loop(st: std.sync.Shared<std.sync.Mutex<State>>, names: std.sync.Channel<u64>, o: Options)
+    needs { std.Log, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, urlchecker.native.C } {
+    let poller = std.sys.Poll.open() catch {
+        e => {
+            std.Log.error("cannot ping", [.Str("error", urlchecker.net.why(e))])
+            return
+        },
+    }
+    defer { let _ = try std.sys.Poll.close(mut poller) }
+    let pings: Vec<Ping> = []
+    let seen: u64 = 0
+    let events: Vec<std.sys.PollEvent> = []
+    while !std.tasks.scope_cancelled() {
+        seen = sync_pings(st, mut pings, mut poller, seen, o)
+        take_resolved(st, mut pings, mut poller)
+
+        // Send at most one request per round, then look for replies: a burst of sends would show up
+        // in the measured round-trip times.
+        let wake = std.sys.Clock.now() + 100_000_000
+        let sent = false
+        for i in 0..pings.len() {
+            let now = std.sys.Clock.now()
+            if pings[i].sent != 0 {
+                let give_up = pings[i].sent + pings[i].timeout
+                if now < give_up {
+                    wake = std.num.min(wake, give_up)
+                    continue
+                }
+                pings[i].sent = 0
+                report(st, pings[i].id, "i/o timeout")
+            }
+            if now < pings[i].next_send {
+                wake = std.num.min(wake, pings[i].next_send)
+                continue
+            }
+            if sent {
+                wake = now
+                continue
+            }
+            let missing = pings[i].sock.is_empty()
+            if !pings[i].resolving && (missing || now - pings[i].resolved >= o.resolve_interval) {
+                pings[i].resolving = true
+                let _ = names.try_send(pings[i].id)
+            }
+            // Keep to the schedule, but do not catch up on requests missed while the host slept.
+            pings[i].next_send = std.num.max(pings[i].next_send + o.ping_interval, now)
+            if !missing {
+                send(st, mut pings[i])
+                sent = true
+            }
+        }
+
+        let now = std.sys.Clock.now()
+        events.clear()
+        let polled = try std.sys.Poll.wait(mut poller, mut events, .Some(wake - std.num.min(wake, now)))
+        if polled is .Err(e) {
+            std.Log.error("cannot ping", [.Str("error", urlchecker.net.why(e))])
+            break
+        }
+        for ev in events {
+            for i in 0..pings.len() { if pings[i].id == ev.token.raw { receive(st, mut pings[i]) } }
+        }
+    }
+    pings.drain_with({ move p => p.close() })
+}
+
+/// Follows a change of the target list; returns the version it is at.
+priv fn sync_pings(st: std.sync.Shared<std.sync.Mutex<State>>, mut pings: Vec<Ping>, mut poller: std.sys.Poller, seen: u64, o: Options) -> u64
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let (version, wanted) = std.sync.Shared.with_mutex(st, { mut s =>
+        let out: Vec<(u64, urlchecker.target.Target)> = []
+        if s.version != seen { for e in s.entries { if e.t.protocol == "icmp" { out.push((e.id, e.t.clone())) } } }
+        (s.version, out)
+    })
+    if version == seen { return seen }
+    let ids: Set<u64> = Set.new()
+    for w in wanted { let _ = ids.insert(w.0) }
+    let i: u64 = 0
+    while i < pings.len() {
+        if ids.contains(pings[i].id) {
+            let _ = ids.remove(pings[i].id)
+            i += 1
+            continue
+        }
+        if !pings[i].sock.is_empty() { let _ = try std.sys.Poll.deregister_fd(mut poller, pings[i].sock[0].sock.fd.borrow()) }
+        if move (try pings.swap_remove(i)) is .Ok(p) { p.close() }
+    }
+    // Spread the new targets over the interval, so that their requests do not go out together.
+    let start = std.sys.Clock.now()
+    let step = o.ping_interval / std.num.max(ids.len(), 1)
+    let n: u64 = 0
+    for w in wanted {
+        if !ids.contains(w.0) { continue }
+        let limit = if w.1.timeout > 0 { w.1.timeout.to_u64() } else { o.timeout }
+        pings.push(Ping { id: w.0, t: w.1.clone(), timeout: std.num.min(limit, o.ping_interval), sock: [], next_send: start + n * step })
+        n += 1
+    }
+    version
+}
+
+/// Opens a socket for each address that came back. A new address replaces the old one and its
+/// series; a failure keeps the last address.
+priv fn take_resolved(st: std.sync.Shared<std.sync.Mutex<State>>, mut pings: Vec<Ping>, mut poller: std.sys.Poller)
+    needs { std.Log, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, urlchecker.native.C } {
+    let answers = std.sync.Shared.with_mutex(st, { mut s =>
+        let out = s.resolved.clone()
+        s.resolved = []
+        out
+    })
+    for a in answers {
+        for i in 0..pings.len() {
+            if pings[i].id != a.0 { continue }
+            pings[i].resolving = false
+            pings[i].resolved = std.sys.Clock.now()
+            let key = pings[i].t.key()
+            let missing = pings[i].sock.is_empty()
+            match a.1 {
+                .Err(e) => {
+                    if missing { report(st, a.0, e.msg) } else {
+                        std.Log.debug("resolve failed, keeping the last address", [.Str("target", key), .Str("error", e.msg)])
+                    }
+                },
+                .Ok(addr) => {
+                    if !missing { if pings[i].sock[0].addr == addr { continue } }
+                    match move (try open_socket(addr, pings[i], mut poller)) {
+                        .Err(e) => if missing { report(st, a.0, e.msg) } else {
+                            std.Log.warn("new address, but no socket for it; keeping the old one", [.Str("target", key), .Str("error", e.msg)])
+                        },
+                        .Ok(sock) => {
+                            let host = pings[i].t.metric_name()
+                            if move (try pings[i].sock.pop()) is .Ok(old) {
+                                let from = old.addr.ip().text()
+                                let _ = try std.sys.Poll.deregister_fd(mut poller, old.sock.fd.borrow())
+                                old.close()
+                                std.sync.Shared.with_mutex(st, { mut s =>
+                                    s.store.delete(.IcmpRequests, urlchecker.store.icmp_key(host, from))
+                                    s.store.delete(.IcmpRtt, urlchecker.store.icmp_key(host, from))
+                                })
+                                std.Log.info("address changed", [.Str("target", key), .Str("from", from), .Str("to", addr.ip().text())])
+                            }
+                            // Create the reply series now, so that a target that never answers shows
+                            // 100% loss, not "no data".
+                            std.sync.Shared.with_mutex(st, { mut s => s.store.touch(.IcmpRtt, urlchecker.store.icmp_key(host, addr.ip().text())) })
+                            pings[i].sock.push(move sock)
+                            pings[i].sent = 0
+                            if missing { pings[i].next_send = std.sys.Clock.now() }
+                        },
+                    }
+                },
+            }
+        }
+    }
+}
+
+priv fn open_socket(addr: std.sys.SocketAddr, p: Ping, mut poller: std.sys.Poller) -> urlchecker.icmp.Pinger
+    needs { std.sys.Net, std.sys.Poll, std.sys.Random, urlchecker.native.C } fails { urlchecker.Error } {
+    let sock = urlchecker.icmp.Pinger.open(addr, p.t.size, p.t.df)?
+    let reg = try std.sys.Poll.register_fd(mut poller, sock.sock.fd.borrow(), std.sys.Token { raw: p.id }, std.sys.Interest.of(.Readable))
+    if reg is .Err(e) {
+        sock.close()
+        fail urlchecker.net.failed("ping", e)
+    }
+    sock
+}
+
+priv fn series(p: Ping) -> str { urlchecker.store.icmp_key(p.t.metric_name(), p.sock[0].addr.ip().text()) }
+
+priv fn send(st: std.sync.Shared<std.sync.Mutex<State>>, mut p: Ping) needs { std.Log, std.sys.Net, std.sys.Clock } {
+    let key = series(p)
+    std.sync.Shared.with_mutex(st, { mut s => if index_of(s, p.id) is .Some(_) { s.store.inc(.IcmpRequests, key) } })
+    p.sent = std.sys.Clock.now()
+    if (try p.sock[0].send()) is .Err(e) {
+        p.sent = 0
+        report(st, p.id, e.msg)
+    }
+}
+
+priv fn receive(st: std.sync.Shared<std.sync.Mutex<State>>, mut p: Ping) needs { std.Log, std.sys.Net, std.sys.Clock } {
+    if p.sock.is_empty() { return }
+    let now = std.sys.Clock.now()
+    match (try p.sock[0].poll()) {
+        .Ok(true) => if p.sent != 0 {
+            let rtt = urlchecker.probe.seconds(now - p.sent)
+            p.sent = 0
+            let key = series(p)
+            std.sync.Shared.with_mutex(st, { mut s => if index_of(s, p.id) is .Some(_) { s.store.observe(.IcmpRtt, key, rtt) } })
+            report(st, p.id, "")
+        },
+        .Ok(false) => {},
+        .Err(e) => if p.sent != 0 {
+            p.sent = 0
+            report(st, p.id, e.msg)
+        },
+    }
+}
+
+priv fn report(st: std.sync.Shared<std.sync.Mutex<State>>, id: u64, error: str) needs { std.Log } {
+    std.sync.Shared.with_mutex(st, { mut s => if index_of(s, id) is .Some(i) { set_state(mut s, i, error) } })
+}

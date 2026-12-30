@@ -1,0 +1,185 @@
+/// Typed owners for the handles of `native/native.c`. Nothing outside this file calls C.
+///
+/// A connection sits in a `linear struct`: the compiler refuses a program that forgets to close one
+/// or closes it twice.
+namespace urlchecker.native
+
+@derive(Copy)
+@repr(transparent)
+priv struct RootsHandle { priv raw: u64 }
+
+@derive(Copy)
+@repr(transparent)
+priv struct TlsHandle { priv raw: u64 }
+
+/// AWS-LC is thread-safe as long as one connection is used by one thread at a time, which the
+/// linear owner guarantees. A root set is read-only once built.
+pub shareable extern service C {
+    priv fn roots_new() -> Option<RootsHandle> = "uc_roots_new"
+    priv fn roots_free(r: RootsHandle) = "uc_roots_free"
+    priv fn roots_add_pem(r: RootsHandle, pem: [u8]) -> i32 = "uc_roots_add_pem"
+    priv fn roots_add_der(r: RootsHandle, der: [u8], ca_only: i32, deny: i32) -> i32 = "uc_roots_add_der"
+    priv fn tls_new(host: [u8], h2: i32) -> Option<TlsHandle> = "uc_tls_new"
+    priv fn tls_free(t: TlsHandle) = "uc_tls_free"
+    priv fn tls_feed(t: TlsHandle, data: [u8]) -> i32 = "uc_tls_feed"
+    priv fn tls_take(t: TlsHandle, mut out: [u8]) -> i32 = "uc_tls_take"
+    priv fn tls_handshake(t: TlsHandle) -> i32 = "uc_tls_handshake"
+    priv fn tls_is_h2(t: TlsHandle) -> i32 = "uc_tls_is_h2"
+    priv fn tls_not_after(t: TlsHandle) -> i64 = "uc_tls_not_after"
+    priv fn tls_verify(t: TlsHandle, roots: RootsHandle, host: [u8]) -> i32 = "uc_tls_verify"
+    priv fn tls_read(t: TlsHandle, mut out: [u8]) -> i32 = "uc_tls_read"
+    priv fn tls_write(t: TlsHandle, data: [u8]) -> i32 = "uc_tls_write"
+    priv fn tls_error(t: TlsHandle, mut out: [u8]) -> i32 = "uc_tls_error"
+    priv fn icmp_open(v6: i32, df: i32, mut raw: i32) -> i32 = "uc_icmp_open"
+}
+
+priv const DONE: i32 = 0
+priv const WANT_READ: i32 = -1
+
+/// The certificates a server's chain may end in. A root set is immutable once built, shared by every
+/// check, and lives as long as the process: it is never freed, so nothing can use a freed one.
+/// The cluster CA is loaded again only when its file changes.
+@derive(Copy)
+pub struct Roots { priv h: RootsHandle }
+
+priv fn flag(b: bool) -> i32 { if b { 1 } else { 0 } }
+
+priv fn no_memory() -> urlchecker.Error { urlchecker.Error { msg: "out of memory" } }
+
+/// A root set from a PEM bundle; fails when it holds no certificate.
+pub fn Roots.from_pem(pem: [u8]) -> Roots needs { C } fails { urlchecker.Error } {
+    let .Some(h) = C.roots_new() else { fail no_memory() }
+    if C.roots_add_pem(h, pem) == 0 {
+        C.roots_free(h)
+        fail urlchecker.Error { msg: "no certificates" }
+    }
+    Roots { h }
+}
+
+/// The machine's root set, minus the certificates it distrusts. `$SSL_CERT_FILE` replaces it.
+pub fn Roots.system() -> Roots needs { C, std.sys.TlsRoots, std.sys.Env, std.sys.Fs } fails { urlchecker.Error } {
+    if std.sys.Env.var("SSL_CERT_FILE") is .Some(path) {
+        if !path.is_empty() {
+            let pem = std.sys.Fs.read(path) catch {
+                std.sys.IoError { kind, .. } => fail urlchecker.Error { msg: "SSL_CERT_FILE $path: $kind" },
+            }
+            return Roots.from_pem(pem)?
+        }
+    }
+    let source = std.sys.TlsRoots.system_roots() catch {
+        std.sys.IoError { kind, .. } => fail urlchecker.Error { msg: "system root certificates: $kind" },
+    }
+    match source {
+        .Pem { bytes } => Roots.from_pem(bytes.view_of())?,
+        .Der { certs, ca_only, denied } => {
+            let .Some(h) = C.roots_new() else { fail no_memory() }
+            for c in certs { let _ = C.roots_add_der(h, c, flag(ca_only), 0) }
+            for c in denied { let _ = C.roots_add_der(h, c, 0, 1) }
+            Roots { h }
+        },
+    }
+}
+
+/// A TLS client over memory buffers. The caller moves bytes between it and the network.
+pub linear struct Tls { priv h: TlsHandle }
+
+pub enum Read {
+    /// Decrypted bytes were appended.
+    Data
+    /// Feed more bytes from the network first.
+    WantRead
+    /// The server closed the connection cleanly.
+    Closed
+}
+
+pub fn Tls.open(host: str, h2: bool) -> Tls needs { C } fails { urlchecker.Error } {
+    let .Some(h) = C.tls_new(std.bytes.of_str(host), flag(h2)) else {
+        fail urlchecker.Error { msg: "tls: invalid host name \"$host\"" }
+    }
+    Tls { h }
+}
+
+pub fn Tls.close(move t: Tls) needs { C } {
+    let Tls { h } = t
+    C.tls_free(h)
+}
+
+priv fn Tls.error(t: Tls) -> urlchecker.Error needs { C } {
+    let buf: Vec<u8> = Vec.filled(256, 0)
+    let n = C.tls_error(t.h, mut buf)
+    let len = if n > 0 { std.num.min(n.to_u64(), 256) } else { 0 }
+    urlchecker.Error { msg: "tls: ${std.text.from_utf8_lossy(buf[0..len])}" }
+}
+
+/// Hands over bytes received from the network.
+pub fn Tls.feed(t: Tls, data: [u8]) needs { C } fails { urlchecker.Error } {
+    if C.tls_feed(t.h, data) != DONE { fail t.error() }
+}
+
+/// Appends the bytes waiting to go to the network.
+pub fn Tls.take(t: Tls, mut out: std.bytes.Bytes) needs { C } {
+    let buf: Vec<u8> = Vec.filled(16_384, 0)
+    loop {
+        let n = C.tls_take(t.h, mut buf)
+        if n <= 0 { break }
+        out.push_bytes(buf[0..std.num.min(n.to_u64(), 16_384)])
+    }
+}
+
+/// Advances the handshake: true when it is done, false when it needs more bytes.
+pub fn Tls.handshake(t: Tls) -> bool needs { C } fails { urlchecker.Error } {
+    match C.tls_handshake(t.h) {
+        DONE => true,
+        WANT_READ => false,
+        _ => fail t.error(),
+    }
+}
+
+pub fn Tls.is_h2(t: Tls) -> bool needs { C } { C.tls_is_h2(t.h) == 1 }
+
+/// The earliest expiry in the server's chain, as Unix seconds; 0 when it sent no certificate.
+pub fn Tls.not_after(t: Tls) -> i64 needs { C } { C.tls_not_after(t.h) }
+
+/// Checks the server's chain and name. Call it after the handshake and before sending anything.
+pub fn Tls.verify(t: Tls, roots: Roots, host: str) needs { C } fails { urlchecker.Error } {
+    if C.tls_verify(t.h, roots.h, std.bytes.of_str(host)) != DONE {
+        let e = t.error()
+        fail urlchecker.Error { msg: e.msg.replace("tls: ", "tls: failed to verify certificate: ") }
+    }
+}
+
+/// Appends decrypted bytes to `out`.
+pub fn Tls.read(t: Tls, mut out: std.bytes.Bytes) -> Read needs { C } fails { urlchecker.Error } {
+    let buf: Vec<u8> = Vec.filled(16_384, 0)
+    let n = C.tls_read(t.h, mut buf)
+    if n > 0 {
+        out.push_bytes(buf[0..std.num.min(n.to_u64(), 16_384)])
+        return .Data
+    }
+    if n == 0 { return .Closed }
+    if n == WANT_READ { return .WantRead }
+    fail t.error()
+}
+
+pub fn Tls.write(t: Tls, data: [u8]) needs { C } fails { urlchecker.Error } {
+    if C.tls_write(t.h, data) != DONE { fail t.error() }
+}
+
+/// A non-blocking ICMP socket, and whether it is a raw one.
+pub linear struct IcmpSocket { pub fd: std.os.Fd, pub raw: bool }
+
+pub fn icmp_open(v6: bool, df: bool) -> IcmpSocket needs { C } fails { urlchecker.Error } {
+    if df && !(std.os.target() is .Linux) { fail urlchecker.Error { msg: "df=true is only supported on Linux" } }
+    let raw: i32 = 0
+    let fd = C.icmp_open(flag(v6), flag(df), mut raw)
+    if fd < 0 {
+        let e = std.sys.io_of(0 - fd, "")
+        fail urlchecker.Error { msg: "open ICMP socket: ${e.kind} (needs CAP_NET_RAW, or a group in net.ipv4.ping_group_range)" }
+    }
+    IcmpSocket { fd: std.os.from_raw(fd), raw: raw == 1 }
+}
+
+pub fn IcmpSocket.close(move s: IcmpSocket) needs { std.sys.Net } {
+    let IcmpSocket { fd, .. } = s
+    std.sys.Net.close_quiet(move fd)
+}

@@ -1,0 +1,9 @@
+namespace urlchecker.web
+
+test "who gets OpenMetrics" {
+    assert wants_open_metrics("application/openmetrics-text;version=1.0.0,text/plain;q=0.5")
+    assert wants_open_metrics("text/plain, application/openmetrics-text; version=1.0.0; q=0.7")
+    assert !wants_open_metrics("application/openmetrics-text;version=0.0.1,text/plain")
+    assert !wants_open_metrics("text/plain;version=0.0.4")
+    assert !wants_open_metrics("")
+}

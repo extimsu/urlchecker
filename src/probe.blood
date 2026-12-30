@@ -1,0 +1,477 @@
+/// Runs one check against a target.
+namespace urlchecker.probe
+
+/// How much of a body is read.
+priv const MAX_BODY: u64 = 1_048_576
+priv const MAX_HEAD: u64 = 65_536
+priv const MAX_REQUESTS: u64 = 10
+
+/// What an HTTP check saw. It is filled in as the check goes, so a check that fails half way still
+/// reports what it learned.
+pub struct HttpInfo {
+    /// 0 when no response arrived.
+    pub status: u16 = 0
+    /// 1.0, 1.1 or 2
+    pub version: f64 = 0.0
+    /// Seconds per phase: dns, connect, tls, processing, transfer.
+    pub phases: Vec<(str, f64)> = []
+    /// The earliest expiry in the server's chain, as Unix seconds; 0 for plain http.
+    pub cert_expiry: i64 = 0
+    pub redirects: u64 = 0
+}
+
+/// What a check measured.
+pub struct Outcome {
+    pub duration_ns: u64 = 0
+    /// Why it failed; empty when the target is up.
+    pub error: str = ""
+    pub http: Option<HttpInfo> = .None
+    pub answers: Vec<str> = []
+}
+
+pub fn Outcome.ok(o: Outcome) -> bool { o.error.is_empty() }
+
+pub fn seconds(ns: u64) -> f64 { ns.to_f64() / 1e9 }
+
+/// The trusted certificates, or why there are none. Loaded once.
+pub enum Trust { Ready { roots: urlchecker.native.Roots }, Missing { msg: str } }
+
+pub fn Trust.load() -> Trust needs { urlchecker.native.C, std.sys.TlsRoots, std.sys.Env, std.sys.Fs } {
+    match (try urlchecker.native.Roots.system()) {
+        .Ok(roots) => .Ready { roots },
+        .Err(e) => .Missing { msg: e.msg.clone() },
+    }
+}
+
+/// Runs one check of `t`. The target's own `timeout=`, when set, replaces `timeout` (nanoseconds).
+pub fn check(t: urlchecker.target.Target, timeout: i64, trust: Trust) -> Outcome
+    needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.Fs, urlchecker.native.C } {
+    let limit = (if t.timeout > 0 { t.timeout } else { std.num.max(timeout, 1) }).to_u64()
+    let out = Outcome {}
+    let start = std.sys.Clock.now()
+    let deadline = start + limit
+    let r = match t.protocol {
+        "http" | "https" => {
+            let info = HttpInfo {}
+            let r = try http_check(t, trust, start, deadline, mut info)
+            out.http = .Some(info)
+            r
+        },
+        "dns" => try dns_check(t, start, deadline, mut out),
+        "icmp" => try ping(t, limit, deadline),
+        "udp" => try dial(t, true, start, deadline),
+        _ => try dial(t, false, start, deadline),
+    }
+    match r {
+        .Ok(ns) => out.duration_ns = ns,
+        .Err(e) => {
+            out.duration_ns = std.sys.Clock.now() - start
+            out.error = e.msg.clone()
+        },
+    }
+    out
+}
+
+/// Opens a connection and closes it right away. A UDP "connection" only proves that the address
+/// resolves and that a route exists: nothing is sent.
+priv fn dial(t: urlchecker.target.Target, udp: bool, start: u64, deadline: u64) -> u64
+    needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.Fs } fails { urlchecker.Error } {
+    let addrs = urlchecker.net.resolve(t.host, urlchecker.net.port_of(t.port)?, t.ip_version, deadline)?
+    let fd = if udp { urlchecker.net.connect_udp(addrs)? } else { urlchecker.net.connect(addrs, deadline)? }
+    let took = std.sys.Clock.now() - start
+    std.sys.Net.close_quiet(move fd)
+    took
+}
+
+priv fn ping(t: urlchecker.target.Target, timeout: u64, deadline: u64) -> u64
+    needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.Fs, urlchecker.native.C } fails { urlchecker.Error } {
+    let addr = urlchecker.icmp.resolve(t.host, t.ip_version, deadline)?
+    let p = urlchecker.icmp.Pinger.open(addr, t.size, t.df)?
+    defer p.close()
+    p.ping(timeout)?
+}
+
+priv fn dns_check(t: urlchecker.target.Target, start: u64, deadline: u64, mut out: Outcome) -> u64
+    needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.Fs } fails { urlchecker.Error } {
+    out.answers = urlchecker.dns.answers(t.name, t.record_type, t.resolver(), t.ip_version, deadline)?
+    let took = std.sys.Clock.now() - start
+    if out.answers.is_empty() { fail urlchecker.Error { msg: "no ${t.record_type} records for ${t.name}" } }
+    if !t.expect.is_empty() {
+        let re = urlchecker.target.compile(t.expect)?
+        for a in out.answers { if re.is_match_bytes_at(std.bytes.of_str(a), 0) { return took } }
+        fail urlchecker.Error { msg: "no ${t.record_type} answer matches \"${t.expect}\": [${std.text.join(out.answers, " ")}]" }
+    }
+    took
+}
+
+/// Whether `code` is in a spec like "200", "2xx", "200-299" or "200,301".
+pub fn status_matches(spec: str, code: u16) -> bool {
+    let c = "$code"
+    for part in (if spec.is_empty() { "200-399" } else { spec }).split(",") {
+        if part.len() == 7 {
+            let lo = std.num.parse_u16(part[0..3].clone()) ?? 1000
+            let hi = std.num.parse_u16(part[4..7].clone()) ?? 0
+            if code >= lo && code <= hi { return true }
+        } else if part.len() == 3 && c.len() == 3 {
+            let same = true
+            for i in 0..3 { if part.byte(i) != 'x' && part.byte(i) != c.byte(i) { same = false } }
+            if same { return true }
+        }
+    }
+    false
+}
+
+/// A connection, encrypted or not, with a deadline.
+priv linear struct Wire {
+    priv fd: std.os.Fd
+    priv tls: Option<urlchecker.native.Tls>
+    priv deadline: u64
+    /// How much of a body to read.
+    priv max_body: u64 = MAX_BODY
+}
+
+priv fn new_wire(move fd: std.os.Fd, https: bool, h2: bool, host: str, deadline: u64) -> Wire
+    needs { std.sys.Net, urlchecker.native.C } fails { urlchecker.Error } {
+    if !https { return Wire { fd: move fd, tls: .None, deadline } }
+    match move (try urlchecker.native.Tls.open(host, h2)) {
+        .Ok(t) => Wire { fd: move fd, tls: .Some(move t), deadline },
+        .Err(e) => {
+            std.sys.Net.close_quiet(move fd)
+            fail e
+        },
+    }
+}
+
+priv fn close_wire(move w: Wire) needs { std.sys.Net, urlchecker.native.C } {
+    let Wire { fd, tls, .. } = w
+    if move tls is .Some(t) { t.close() }
+    std.sys.Net.close_quiet(move fd)
+}
+
+priv fn Wire.flush(w: Wire) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, urlchecker.native.C } fails { urlchecker.Error } {
+    if w.tls is .Some(t) {
+        let out = std.bytes.Bytes.new()
+        t.take(mut out)
+        urlchecker.net.send_all(w.fd, out, w.deadline)?
+    }
+}
+
+priv fn Wire.send(w: Wire, data: std.bytes.Bytes) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, urlchecker.native.C } fails { urlchecker.Error } {
+    if w.tls is .Some(t) {
+        t.write(data.view_of())?
+        w.flush()?
+    } else {
+        urlchecker.net.send_all(w.fd, data, w.deadline)?
+    }
+}
+
+/// Appends what the server sent; false when it closed the connection.
+priv fn Wire.recv(w: Wire, mut into: std.bytes.Bytes) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, urlchecker.native.C } fails { urlchecker.Error } {
+    let .Some(t) = w.tls else { return urlchecker.net.recv(w.fd, mut into, 65_536, w.deadline)? > 0 }
+    let raw = std.bytes.Bytes.new()
+    loop {
+        match t.read(mut into)? {
+            .Data => return true,
+            .Closed => return false,
+            .WantRead => {
+                w.flush()?
+                raw.clear()
+                if urlchecker.net.recv(w.fd, mut raw, 65_536, w.deadline)? == 0 { return false }
+                t.feed(raw.view_of())?
+            },
+        }
+    }
+}
+
+priv fn shake(w: Wire) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, urlchecker.native.C } fails { urlchecker.Error } {
+    let .Some(t) = w.tls else { return }
+    let raw = std.bytes.Bytes.new()
+    loop {
+        let step = try t.handshake()
+        // On failure this sends the alert that tells the server why.
+        let sent = try w.flush()
+        if step? {
+            sent?
+            return
+        }
+        sent?
+        raw.clear()
+        if urlchecker.net.recv(w.fd, mut raw, 65_536, w.deadline)? == 0 {
+            fail urlchecker.Error { msg: "tls: server closed the connection during the handshake" }
+        }
+        t.feed(raw.view_of())?
+    }
+}
+
+priv fn add_phase(mut info: HttpInfo, name: str, since: u64) needs { std.sys.Clock } {
+    let took = seconds(std.sys.Clock.now() - since)
+    for i in 0..info.phases.len() {
+        if info.phases[i].0 == name {
+            info.phases[i].1 += took
+            return
+        }
+    }
+    info.phases.push((name.clone(), took))
+}
+
+/// `http.Url` keeps the brackets of an IPv6 host.
+priv fn bare_host(url: http.Url) -> str { url.host.trim_matches("[]").clone() }
+
+/// The `Host` a URL stands for: the port only when it is not the scheme's own.
+priv fn authority(url: http.Url) -> str {
+    let default = if url.scheme is .Https { 443u16 } else { 80u16 }
+    let host = bare_host(url)
+    let h = if host.contains(":") { "[$host]" } else { host }
+    if url.port == default || url.port == 0 { h } else { "$h:${url.port}" }
+}
+
+priv fn open_wire(t: urlchecker.target.Target, url: http.Url, trust: Trust, h2: bool, deadline: u64, mut info: HttpInfo) -> Wire
+    needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.Fs, urlchecker.native.C } fails { urlchecker.Error } {
+    let https = url.scheme is .Https
+    let host = bare_host(url)
+    let port = if url.port != 0 { url.port } else if https { 443u16 } else { 80u16 }
+    let literal = (try std.sys.IpAddr.parse(host)).is_ok()
+    let from = std.sys.Clock.now()
+    let addrs = try urlchecker.net.resolve(host, port, t.ip_version, deadline)
+    if !literal { add_phase(mut info, "dns", from) }
+    from = std.sys.Clock.now()
+    let conn = try urlchecker.net.connect(addrs?, deadline)
+    add_phase(mut info, "connect", from)
+    let fd = move conn?
+    let w = new_wire(move fd, https, h2, host, deadline)?
+    errdefer close_wire(move w)
+    if https {
+        from = std.sys.Clock.now()
+        let shaken = try shake(w)
+        add_phase(mut info, "tls", from)
+        shaken?
+        if w.tls is .Some(tls) {
+            // Record the expiry first: an expired certificate still reports when it expired.
+            let at = tls.not_after()
+            if at != 0 && (info.cert_expiry == 0 || at < info.cert_expiry) { info.cert_expiry = at }
+            if !t.insecure {
+                match trust {
+                    .Ready { roots } => tls.verify(roots, host)?,
+                    .Missing { msg } => fail urlchecker.Error { msg: "tls: no root certificates: $msg" },
+                }
+            }
+        }
+    }
+    w
+}
+
+/// One response: its `Location`, if any. The status is in `info`, the body in `body`.
+priv struct Response { priv location: Option<str> = .None }
+
+priv fn bad_reply(why: str) -> urlchecker.Error { urlchecker.Error { msg: "malformed HTTP response: $why" } }
+
+priv fn body_error(why: str) -> urlchecker.Error { urlchecker.Error { msg: "read body: $why" } }
+
+/// `extra` is more header lines, each with its line break.
+priv fn exchange_h1(w: Wire, url: http.Url, method: str, host: str, extra: str, mut info: HttpInfo, mut body: std.bytes.Bytes) -> Response
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, urlchecker.native.C } fails { urlchecker.Error } {
+    let req = std.bytes.Bytes.new()
+    req.push_str("$method ${url.target} HTTP/1.1\r\nHost: $host\r\nUser-Agent: urlchecker\r\nConnection: close\r\n$extra\r\n")
+    w.send(req)?
+    let sent = std.sys.Clock.now()
+    let rx = std.bytes.Bytes.new()
+    let first: u64 = 0
+    let head_only = method == "HEAD"
+    let head = loop {
+        let end = std.bytes.find(rx.view_of(), 0, rx.len(), b"\r\n\r\n")
+        if end < rx.len() {
+            let h = http.parse_reply_head(rx.view_of(), head_only) catch { http.BadReply { at } => fail bad_reply("byte $at") }
+            // 1xx responses come before the real one; 101 ends HTTP on this connection.
+            if h.status >= 200 || h.status == 101 { break h }
+            rx.consume(end + 4)
+            continue
+        }
+        if rx.len() > MAX_HEAD { fail bad_reply("header too large") }
+        let open = w.recv(mut rx)?
+        if first == 0 && rx.len() > 0 {
+            add_phase(mut info, "processing", sent)
+            first = std.sys.Clock.now()
+        }
+        if !open { fail urlchecker.Error { msg: "server closed the connection without a complete response" } }
+    }
+    info.status = head.status
+    info.version = if head.minor == 0 { 1.0 } else { 1.1 }
+    let resp = Response {}
+    for line in head.headers.split("\r\n") {
+        if (try line.split_once(":")) is .Ok(kv) {
+            if resp.location is .None && kv.before.eq_ignore_ascii_case("location") { resp.location = .Some(kv.after.trim().clone()) }
+        }
+    }
+
+    rx.consume(head.body_start)
+    let read = try read_h1_body(w, head.framing, mut rx, mut body)
+    add_phase(mut info, "transfer", first)
+    read?
+    resp
+}
+
+priv fn read_h1_body(w: Wire, framing: http.BodyFraming, mut rx: std.bytes.Bytes, mut body: std.bytes.Bytes)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, urlchecker.native.C } fails { urlchecker.Error } {
+    match framing {
+        .Empty => {},
+        .Sized { len } => {
+            let want = std.num.min(len, w.max_body)
+            while rx.len() < want {
+                let open = w.recv(mut rx) catch { urlchecker.Error { msg } => fail body_error(msg) }
+                if !open { fail body_error("unexpected EOF") }
+            }
+            body.push_bytes(rx.view_range(0, want))
+        },
+        .UntilClose => {
+            while rx.len() < w.max_body {
+                let open = w.recv(mut rx) catch { urlchecker.Error { msg } => fail body_error(msg) }
+                if !open { break }
+            }
+            body.push_bytes(rx.view_range(0, std.num.min(rx.len(), w.max_body)))
+        },
+        .Chunked => {
+            let d = http.ChunkedDecoder.new()
+            loop {
+                let used = d.feed(rx.view_of(), mut body) catch { http.BadReply { .. } => fail body_error("invalid chunk") }
+                rx.consume(used)
+                if d.is_done() { break }
+                if body.len() >= w.max_body {
+                    body.truncate(w.max_body)
+                    break
+                }
+                if rx.len() > MAX_HEAD { fail body_error("chunk header too large") }
+                let open = w.recv(mut rx) catch { urlchecker.Error { msg } => fail body_error(msg) }
+                if !open { fail body_error("unexpected EOF") }
+            }
+        },
+    }
+}
+
+priv fn exchange_h2(w: Wire, url: http.Url, method: str, host: str, mut info: HttpInfo, mut body: std.bytes.Bytes) -> Response
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, urlchecker.native.C } fails { urlchecker.Error } {
+    let out = std.bytes.Bytes.new()
+    let h2 = http.H2Conn.open(.Client, http.H2Config { mode: .Streaming }, mut out)
+    let headers: Vec<http.H2Field> = [
+        http.H2Field.new(":method", std.bytes.of_str(method)), http.H2Field.new(":scheme", "https"),
+        http.H2Field.new(":authority", std.bytes.of_str(host)), http.H2Field.new(":path", std.bytes.of_str(url.target)),
+        http.H2Field.new("user-agent", "urlchecker"),
+    ]
+    let id = h2.open_stream(move headers, true, mut out) catch { http.H2Error { code, .. } => fail urlchecker.Error { msg: "http2: $code" } }
+    w.send(out)?
+    let sent = std.sys.Clock.now()
+    let first: u64 = 0
+    let rx = std.bytes.Bytes.new()
+    let resp = Response {}
+    let done = false
+    while !done {
+        out.clear()
+        let at: u64 = 0
+        while !done {
+            let got = try h2.receive_stream(rx.view_of(), mut at, mut out)
+            match move got {
+                .Ok(.None) => break,
+                .Ok(.Some(ev)) => match move ev {
+                    .Headers { stream, headers, end_stream } => if stream == id {
+                        for f in headers {
+                            let v = std.text.from_utf8_lossy(f.value)
+                            if f.named(":status") { info.status = std.num.parse_u16(v) ?? 0 }
+                            if f.named("location") && resp.location is .None { resp.location = .Some(v) }
+                        }
+                        if info.status < 200 || info.status > 999 { fail bad_reply("http2 status") }
+                        info.version = 2.0
+                        done = end_stream
+                    },
+                    .Data { stream, bytes, end_stream } => if stream == id {
+                        body.push_bytes(bytes)
+                        done = end_stream
+                        if body.len() >= MAX_BODY {
+                            body.truncate(MAX_BODY)
+                            done = true
+                        }
+                        if !done {
+                            h2.release_stream_capacity(id, bytes.len(), mut out) catch { http.H2Error { code, .. } => fail body_error("http2: $code") }
+                        }
+                    },
+                    .Trailers { stream, .. } => if stream == id { done = true },
+                    .Reset { stream, code } => if stream == id { fail urlchecker.Error { msg: "http2: stream reset by the server (code $code)" } },
+                    .GoAway { last, code } => if last < id { fail urlchecker.Error { msg: "http2: server refused the request (code $code)" } },
+                    .Informational { .. } => {},
+                },
+                .Err(e) => fail urlchecker.Error { msg: "http2: ${e.code}" },
+            }
+        }
+        rx.consume(at)
+        if done { break }
+        if out.len() > 0 { w.send(out)? }
+        let open = w.recv(mut rx)?
+        if first == 0 && rx.len() > 0 {
+            add_phase(mut info, "processing", sent)
+            first = std.sys.Clock.now()
+        }
+        if !open {
+            fail if info.version > 0.0 { body_error("unexpected EOF") } else { urlchecker.Error { msg: "server closed the connection without a complete response" } }
+        }
+    }
+    add_phase(mut info, "transfer", first)
+    resp
+}
+
+/// Requests `t.url` on a new connection, so that every check measures DNS, connect and TLS. Fails
+/// on a status outside `t.status`, or a body that does not match `t.body`.
+priv fn http_check(t: urlchecker.target.Target, trust: Trust, start: u64, deadline: u64, mut info: HttpInfo) -> u64
+    needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.Fs, urlchecker.native.C } fails { urlchecker.Error } {
+    let url = http.parse_url(t.url) catch { http.BadUrl { .. } => fail urlchecker.Error { msg: "invalid URL ${t.url}" } }
+    let method = if t.method.is_empty() { "GET" } else { t.method.clone() }
+    let host = if t.host_header.is_empty() { authority(url) } else { t.host_header.clone() }
+    let body = std.bytes.Bytes.new()
+    let requests: u64 = 0
+    loop {
+        requests += 1
+        body.clear()
+        // A redirect starts over: until its response arrives there is no status to report.
+        info.status = 0
+        info.version = 0.0
+        let resp = {
+            let w = open_wire(t, url, trust, true, deadline, mut info)?
+            defer close_wire(move w)
+            let h2 = if w.tls is .Some(tls) { tls.is_h2() } else { false }
+            if h2 { exchange_h2(w, url, method, host, mut info, mut body)? } else { exchange_h1(w, url, method, host, "", mut info, mut body)? }
+        }
+        let redirect = match info.status { 301 | 302 | 303 | 307 | 308 => true, _ => false }
+        let .Some(loc) = resp.location else { break }
+        if !redirect || t.no_follow { break }
+        if requests >= MAX_REQUESTS { fail urlchecker.Error { msg: "stopped after $MAX_REQUESTS redirects" } }
+        info.redirects += 1
+        let to = http.resolve_location(url, loc) catch { _ => fail urlchecker.Error { msg: "invalid redirect to \"$loc\"" } }
+        // A Host override belongs to the first site: keep it only for a redirect within it.
+        if t.host_header.is_empty() || loc.contains("://") || loc.starts_with("//") { host = authority(to) }
+        if info.status <= 303 && method != "HEAD" { method = "GET" }
+        url = to
+    }
+    let took = std.sys.Clock.now() - start
+    if !status_matches(t.status, info.status) {
+        fail urlchecker.Error { msg: "status ${info.status}, want ${t.status}" }
+    }
+    if !t.body.is_empty() {
+        let re = urlchecker.target.compile(t.body)?
+        if !re.is_match_bytes_at(body.view_of(), 0) {
+            fail urlchecker.Error { msg: "body does not match \"${t.body}\" (first ${body.len()} bytes read)" }
+        }
+    }
+    took
+}
+
+/// Gets `url` once over a verified connection, without following redirects; returns the status and
+/// up to `max_body` bytes. For the Kubernetes API.
+pub fn get(url: str, extra_headers: str, trust: Trust, timeout: u64, max_body: u64) -> (u16, std.bytes.Bytes)
+    needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.Fs, urlchecker.native.C } fails { urlchecker.Error } {
+    let u = http.parse_url(url) catch { http.BadUrl { .. } => fail urlchecker.Error { msg: "invalid URL $url" } }
+    let info = HttpInfo {}
+    let body = std.bytes.Bytes.new()
+    let w = open_wire(urlchecker.target.Target { protocol: "https" }, u, trust, false, std.sys.Clock.now() + timeout, mut info)?
+    defer close_wire(move w)
+    w.max_body = max_body
+    let _ = exchange_h1(w, u, "GET", authority(u), extra_headers, mut info, mut body)?
+    (info.status, move body)
+}

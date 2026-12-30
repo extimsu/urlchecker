@@ -17,11 +17,12 @@ Contents:
 
 1. Get urlchecker. Use one of these:
 
-   - A binary for Linux, macOS or Windows from the [releases page](https://github.com/extimsu/urlchecker/releases).
+   - A binary for Linux (x86-64 or arm64, glibc 2.34 or later) or macOS (Apple silicon) from the [releases page](https://github.com/extimsu/urlchecker/releases).
    - The image `ghcr.io/extimsu/urlchecker`. It is multi-arch and signed with cosign.
-   - A build from source, which needs Go 1.26 or later:
+   - A build from source, which needs clang 19 or later and the [Blood](https://github.com/anomalyco/blood) toolchain. The script installs the version this project is pinned to:
 
      ```console
+     hack/install-blood.sh ~/blood && export PATH=~/blood:$PATH
      make build
      ```
 
@@ -470,7 +471,7 @@ About the exporter itself:
 | Metric | Type | Meaning |
 |--------|------|---------|
 | `urlchecker_target_info` | gauge | `1` per target, with `protocol`, `target` and the target's labels |
-| `urlchecker_build_info` | gauge | `1`, with `version`, `revision` and `goversion` |
+| `urlchecker_build_info` | gauge | `1`, with `version`, `revision` and `bloodversion` |
 | `urlchecker_config_last_reload_successful` | gauge | `1` if the last load of the files worked |
 | `urlchecker_config_last_reload_success_timestamp_seconds` | gauge | When the files last loaded |
 | `urlchecker_discovery_targets` | gauge | Targets from node discovery |
@@ -484,7 +485,7 @@ About the exporter itself:
 - **ICMP.** An ICMP check sends one echo request and waits for the reply that matches its ID and sequence number. It proves the host's network stack answers.
 - **HTTP.**
   - An HTTP check makes a full request on a new connection, reads up to 1 MiB of the body, and compares the status and body with the options.
-  - The phases come from Go's `httptrace`. Over redirects they add up.
+  - Over redirects, the phases add up.
 - **DNS.** A DNS check asks one resolver for one record type, over UDP with TCP fallback.
 
 ### Why ICMP has its own loop
@@ -499,7 +500,7 @@ A retry turns a lost packet or a refused connection into a pass, so the metrics 
 
 ### Raw and unprivileged ICMP sockets
 
-A raw ICMP socket needs `CAP_NET_RAW`, and it receives a copy of every ICMP packet that reaches the host. Each pinger has its own socket and filters by ID, sequence number and source address.
+A raw ICMP socket needs `CAP_NET_RAW`, and it can receive a copy of every ICMP packet that reaches the host. Each target has its own socket, connected to the target so that the kernel passes on only its packets. Replies are then matched by ID and sequence number.
 
 The unprivileged ping socket (Linux `SOCK_DGRAM`) needs no capability, but `net.ipv4.ping_group_range` must cover the process group. On Linux the kernel sets the echo ID and delivers only the matching replies.
 
@@ -515,14 +516,25 @@ The exporter hashes the content of its config and target files and compares the 
 
 It hashes content rather than watching for file events because of how Kubernetes updates a ConfigMap volume. The kubelet swaps a symlink to a new directory, and file-event watchers often miss that, while a content hash catches it. A changed set is diffed against the running one, so unchanged targets keep their state and their pingers.
 
-### Why discovery polls the API with the standard library
+### Why discovery polls the API
 
 Node discovery lists `/api/v1/nodes` every `--discovery-interval`, using the pod's service-account token and CA. It re-reads the token every time, because projected tokens rotate.
 
-A client-go informer would react faster. It would also add tens of megabytes to the binary and a dependency tree for one list call. Nodes come and go in minutes, not seconds, so a 30-second poll is enough.
+A watch would react faster, but it needs reconnect and resync logic for what is one list call. Nodes come and go in minutes, not seconds, so a 30-second poll is enough.
+
+### Blood, and what it means for production
+
+urlchecker is written in [Blood](https://github.com/anomalyco/blood). Versions up to 0.3.0 were written in Go. Blood is pre-alpha, so weigh that before you rely on this version:
+
+- **The language.** Its ownership checker has known gaps, and releases change the language. The toolchain is pinned by version and checksum in [`hack/install-blood.sh`](hack/install-blood.sh).
+- **TLS.** Blood's own TLS is unaudited and speaks only TLS 1.3, so urlchecker doesn't use it. TLS 1.2 and 1.3 come from AWS-LC through a small C file, [`native/native.c`](native/native.c). The AWS-LC archives are pinned by SHA-256 in [`package.blood`](package.blood).
+- **HTTP/2, YAML, JSON and regular expressions** come from Blood's own packages. Regular expressions run in linear time, as they did in Go.
+- **Tests.** CI runs the unit tests and [`tests/e2e.py`](tests/e2e.py), which tests the real binary against local servers, also under AddressSanitizer and ThreadSanitizer.
 
 ### Limits
 
+- **Workers:** each one is a thread, so `--workers` is capped at 1000.
+- **DNS on macOS:** the system resolver can't be interrupted, so a check can outlast its timeout while a name server is silent. On Linux the timeout holds.
 - **Duplicate targets:** a target can be listed only once, because two copies would write the same series. To ping one host with two payload sizes, use its name and its IP.
 - **Sockets:** there is one socket per ICMP target. That's fine for tens of targets; a shared socket would scale better to hundreds.
 - **`df=true`:** it is Linux only.

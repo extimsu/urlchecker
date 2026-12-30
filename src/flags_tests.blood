@@ -1,0 +1,32 @@
+namespace urlchecker.flags
+
+priv fn given(args: Vec<str>) -> Vec<(str, str)> fails { urlchecker.Error } {
+    match parse(args)? { .Given { flags } => flags.clone(), .Help => [("help", "")] }
+}
+
+test "flags in every spelling" {
+    assert given(["-url", "a", "--port=443", "--json", "-metrics=false", "rest", "--nope"])? ==
+        [("url", "a"), ("port", "443"), ("json", "true"), ("metrics", "false")]
+    assert given(["--file=a=b"])? == [("file", "a=b")]
+    assert given(["-h"])? == [("help", "")]
+    assert given([])?.is_empty()
+}
+
+test "bad flags are refused" {
+    for args in [["--nope"], ["--url"], ["--workers=many"], ["--check-interval=5"], ["--json=2"], ["---x"], ["--=x"]] {
+        assert (try given(args.to_vec())).is_err()
+    }
+}
+
+test "flags win over the config, and only those given" {
+    let c = urlchecker.config.parse("port: 1\nworkers: 7\nurls: [a]")?
+    apply(given(["--port", "2", "--url", "b,c"])?, mut c)
+    assert c.port == "2" && c.workers == 7 && c.urls == ["b", "c"]
+}
+
+test "commas in quotes and labels do not split" {
+    assert split_list("a:1, b:2 ,,") == ["a:1", "b:2"]
+    assert split_list(r#"icmp://h {a="1", b="2"},https://x/ body="a,b\",c",y"#) == [r#"icmp://h {a="1", b="2"}"#, r#"https://x/ body="a,b\",c""#, "y"]
+    assert split_list("dns:///caf\u{e9}.test,b") == ["dns:///caf\u{e9}.test", "b"]
+    assert split_list("").is_empty()
+}

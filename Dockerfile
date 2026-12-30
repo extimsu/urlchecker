@@ -1,24 +1,25 @@
 # syntax=docker/dockerfile:1
-# Local and CI image build. Releases use Dockerfile.release with the binaries
-# GoReleaser already built.
-FROM --platform=$BUILDPLATFORM golang:1.27@sha256:5f1b98fa02fe396ebce2a0227a0e08309e11792915b9dd2e1f71053d7e7e6666 AS build
-ARG TARGETOS TARGETARCH TARGETVARIANT
+# Builds the binary for the platform it runs on, and the image around it. Releases take the
+# binaries from the `bin` stage and package them with Dockerfile.release.
+FROM debian:trixie-slim@sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089015a639b502e123d48979 AS build
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates clang curl git libc6-dev lld \
+    && rm -rf /var/lib/apt/lists/*
+WORKDIR /src
+COPY package.blood package.lock ./
+COPY hack ./hack
+RUN hack/install-blood.sh /opt/blood
+ENV PATH=/opt/blood:$PATH
+COPY . .
 ARG VERSION=dev
 ARG COMMIT=unknown
 ARG DATE=unknown
-WORKDIR /src
-COPY go.mod go.sum ./
-RUN --mount=type=cache,target=/go/pkg/mod go mod download
-COPY . .
-RUN --mount=type=cache,target=/go/pkg/mod --mount=type=cache,target=/root/.cache/go-build \
-    CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH GOARM=${TARGETVARIANT#v} \
-    go build -trimpath -ldflags "-s -w \
-      -X github.com/extimsu/urlchecker/version.Version=${VERSION} \
-      -X github.com/extimsu/urlchecker/version.GitCommit=${COMMIT} \
-      -X github.com/extimsu/urlchecker/version.BuildDate=${DATE}" \
-    -o /out/urlchecker .
+RUN --mount=type=cache,target=/root/.cache/blood \
+    VERSION=$VERSION COMMIT=$COMMIT DATE=$DATE hack/build.sh /out/urlchecker
 
-FROM gcr.io/distroless/static-debian12:nonroot@sha256:afa5c872c891853ca7fcf1f12c3edb23f7eeef36189728842dd51042ff57f7ab
+FROM scratch AS bin
+COPY --from=build /out/urlchecker /urlchecker
+
+FROM gcr.io/distroless/base-debian13:nonroot@sha256:90ec1ffea069bc956aefca8e868eaf22db7126950e25fc63913c07a5c518ec75
 COPY --from=build /out/urlchecker /usr/local/bin/urlchecker
 USER 65532:65532
 EXPOSE 9090

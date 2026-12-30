@@ -60,11 +60,12 @@ Ready to contribute? Here's how to set up `urlchecker` for local development.
 
 4. When you're done making changes, check that your changes pass the tests::
 ```bash
-    $ make test   # go test -race
-    $ make lint   # golangci-lint, the same version CI uses
+    $ hack/install-blood.sh ~/blood && export PATH=~/blood:$PATH
+    $ make test   # unit tests
+    $ make e2e    # the binary against local servers; use sudo on Linux for ICMP
+    $ make lint
 ```
-5. Optional: build every release artifact locally with `make snapshot` (needs
-   GoReleaser and Docker).
+5. Optional: build the image locally with `make image`.
 6. Commit your changes and push your branch to GitHub::
 ```bash
     $ git add .
@@ -88,9 +89,19 @@ Releasing
 
 Maintainers release by pushing a tag. CI does the rest:
 
-* `vX.Y.Z` runs `.github/workflows/release.yaml`. GoReleaser builds the
+* `vX.Y.Z` runs `.github/workflows/release.yaml`. It builds the
   binaries, archives, checksums and SBOMs, and the multi-arch images
   `ghcr.io/extimsu/urlchecker:X.Y.Z` (also `docker.io/extim/urlchecker` when the
   `DOCKERHUB_USERNAME` and `DOCKERHUB_TOKEN` secrets are set). It signs the
   images and the checksum file with cosign keyless and publishes a GitHub release.
 * `chart-vX.Y.Z` publishes the Helm chart; see `.github/workflows/chart.yaml`.
+
+Dependencies
+------------
+
+Dependabot covers the GitHub Actions and base images only. Check these by hand:
+
+* The Blood toolchain: `toolchain` in `package.blood` and the checksums in
+  `hack/install-blood.sh`, then `blood pkg lock`.
+* AWS-LC: the archive URLs and checksums in `package.blood`. Watch
+  https://github.com/aws/aws-lc/security/advisories.

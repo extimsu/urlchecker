@@ -1,0 +1,14 @@
+namespace urlchecker.log
+
+test "a value cannot forge a log line" {
+    let fields: Vec<std.log.Field> = [.Str("target", "a b"), .Str("error", "x\nlevel=ERROR"), .Uint("n", 3), .Str("e", "")]
+    let text = line("T", .Warn, "target down", fields, false)
+    assert text == "time=T level=WARN msg=\"target down\" target=\"a b\" error=\"x\\nlevel=ERROR\" n=3 e=\"\"\n"
+    let json = line("T", .Info, "stopped", [.Str("k", "q\"")], true)
+    assert json == "{\"time\":\"T\",\"level\":\"INFO\",\"msg\":\"stopped\",\"k\":\"q\\\"\"}\n"
+}
+
+test "levels" {
+    assert level_of("Warn")? is .Warn
+    assert (try level_of("loud")).is_err()
+}

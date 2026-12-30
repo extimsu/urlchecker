@@ -1,0 +1,187 @@
+/// The command line. Flags behave as they did with Go's flag package, so existing command lines
+/// and container args keep working: `-x v`, `--x v`, `-x=v`, and `-b` or `-b=false` for booleans.
+namespace urlchecker.flags
+
+priv enum Type { Text, Int, Bool, Duration }
+
+priv struct Flag { priv name: str, priv ty: Type, priv help: str, priv default: str = "" }
+
+/// Sorted by name, as `--help` lists them.
+priv fn table() -> Vec<Flag> {
+    [
+        Flag { name: "check-interval", ty: .Duration, help: "interval between TCP and UDP checks", default: "30s" },
+        Flag { name: "circuit-threshold", ty: .Int, help: "deprecated, ignored" },
+        Flag { name: "circuit-timeout", ty: .Duration, help: "deprecated, ignored" },
+        Flag { name: "config", ty: .Text, help: "YAML or JSON config file; flags override it" },
+        Flag { name: "crit-threshold", ty: .Duration, help: "response time shown as critical (one-shot)", default: "1s" },
+        Flag { name: "discover-exclude-self", ty: .Bool, help: "skip the node named in $$NODE_NAME (the pod's own node)" },
+        Flag { name: "discover-nodes", ty: .Text, help: "exporter in Kubernetes: check every node's InternalIP, ex: icmp,tcp:10250" },
+        Flag { name: "discovery-interval", ty: .Duration, help: "how often to list the nodes", default: "30s" },
+        Flag { name: "exporter", ty: .Bool, help: "Prometheus exporter: TCP/UDP every --check-interval, ICMP every --ping-interval" },
+        Flag { name: "file", ty: .Text, help: "file with one target per line, ex: urls.txt" },
+        Flag { name: "group", ty: .Text, help: "put every target in this group" },
+        Flag { name: "json", ty: .Bool, help: "JSON output (one-shot and metrics modes)" },
+        Flag { name: "log-format", ty: .Text, help: "log format: text or json", default: "\"text\"" },
+        Flag { name: "log-level", ty: .Text, help: "log level: debug, info, warn or error", default: "\"info\"" },
+        Flag { name: "metrics", ty: .Bool, help: "check every --check-interval and serve /metrics (with retries)" },
+        Flag { name: "metrics-port", ty: .Int, help: "port for /metrics, /healthz and /readyz", default: "9090" },
+        Flag { name: "ping-interval", ty: .Duration, help: "interval between echo requests to each icmp:// target in exporter mode", default: "1s" },
+        Flag { name: "port", ty: .Text, help: "port for targets without one, ex: 443", default: "\"80\"" },
+        Flag { name: "protocol", ty: .Text, help: "protocol for targets without a prefix: tcp, udp, icmp, http, https or dns", default: "\"tcp\"" },
+        Flag { name: "reload-interval", ty: .Duration, help: "exporter: check the config and target files for changes this often (0 = only on SIGHUP)", default: "30s" },
+        Flag { name: "resolve-interval", ty: .Duration, help: "exporter: resolve icmp:// host names again this often", default: "1m0s" },
+        Flag { name: "retry-count", ty: .Int, help: "retries after a failed check (one-shot and metrics modes)", default: "3" },
+        Flag { name: "retry-delay", ty: .Duration, help: "first retry delay, doubled each retry", default: "1s" },
+        Flag { name: "timeout", ty: .Text, help: "connect timeout, ex: 3s", default: "\"5s\"" },
+        Flag { name: "url", ty: .Text, help: "targets to check, comma-separated, ex: example.com:443,icmp://10.0.0.1" },
+        Flag { name: "version", ty: .Bool, help: "print the version and exit" },
+        Flag { name: "warn-threshold", ty: .Duration, help: "response time shown as a warning (one-shot)", default: "500ms" },
+        Flag { name: "workers", ty: .Int, help: "concurrent TCP and UDP checks in exporter mode", default: "5" },
+    ]
+}
+
+/// Shown when there is nothing to check.
+pub const SHORT_HELP: str = """
+urlchecker checks TCP, UDP, ICMP, HTTP(S) and DNS targets.
+
+Usage:
+  urlchecker --url example.com:443[,icmp://10.0.0.1]   check once, exit 1 if a target is down
+  urlchecker --url "https://example.com/health status=200 body=ok"
+  urlchecker --url "dns://10.0.0.53/example.com type=A"
+  urlchecker --file targets.txt                         one target per line
+  urlchecker --metrics --check-interval 30s             check repeatedly and serve /metrics
+  urlchecker --exporter --file targets.txt              Prometheus exporter; ICMP every --ping-interval
+  urlchecker --config urlchecker.yaml                   YAML or JSON config; flags override it
+
+Run urlchecker --help for every flag.
+"""
+
+pub fn usage() -> str {
+    let out = "Usage of urlchecker:\n"
+    for f in table() {
+        let ty = match f.ty { .Text => " string", .Int => " int", .Duration => " duration", .Bool => "" }
+        out.push("  -${f.name}$ty\n    \t${f.help}")
+        if !f.default.is_empty() { out.push(" (default ${f.default})") }
+        out.push("\n")
+    }
+    out
+}
+
+pub enum Parsed {
+    /// `--help`
+    Help
+    /// The flags given, in order. The last one wins.
+    Given { flags: Vec<(str, str)> }
+}
+
+/// Reads the arguments and checks every value against its flag's type.
+pub fn parse(args: Vec<str>) -> Parsed fails { urlchecker.Error } {
+    let given: Vec<(str, str)> = []
+    let i: u64 = 0
+    while i < args.len() {
+        let arg = args[i].clone()
+        i += 1
+        if !arg.starts_with("-") || arg == "-" || arg == "--" { break }
+        let body = if arg.starts_with("--") { arg[2..arg.len()].clone() } else { arg[1..arg.len()].clone() }
+        if body.starts_with("-") || body.starts_with("=") { fail urlchecker.Error { msg: "bad flag syntax: $arg" } }
+        let name = body.clone()
+        let value: Option<str> = .None
+        if body.contains("=") {
+            let at = body.find("=") ?? 0
+            name = body[0..at].clone()
+            value = .Some(body[at + 1..body.len()].clone())
+        }
+        if name == "help" || name == "h" { return .Help }
+        let ty: Option<Type> = .None
+        for f in table() { if f.name == name { ty = .Some(f.ty.clone()) } }
+        let .Some(t) = ty else { fail urlchecker.Error { msg: "flag provided but not defined: -$name" } }
+        if t is .Bool {
+            let v = value ?? "true"
+            let b = urlchecker.target.parse_bool(v) catch { _ => fail urlchecker.Error { msg: "invalid boolean value \"$v\" for -$name: parse error" } }
+            given.push((name, "$b"))
+            continue
+        }
+        if value is .None {
+            if i >= args.len() { fail urlchecker.Error { msg: "flag needs an argument: -$name" } }
+            value = .Some(args[i].clone())
+            i += 1
+        }
+        let v = value ?? ""
+        let number: Option<i64> = match t {
+            .Int => try std.num.parse_i64(v),
+            .Duration => try urlchecker.duration.parse(v),
+            _ => .Some(0),
+        }
+        if number is .None { fail urlchecker.Error { msg: "invalid value \"$v\" for flag -$name: parse error" } }
+        given.push((name, v))
+    }
+    .Given { flags: given }
+}
+
+/// Applies the flags given on the command line over the config file.
+pub fn apply(flags: Vec<(str, str)>, mut c: urlchecker.config.Config) {
+    for f in flags {
+        let v = f.1.clone()
+        // `parse` has checked the numbers.
+        let n = std.num.parse_i64(v) ?? 0
+        let on = v == "true"
+        match f.0 {
+            "url" => c.urls = split_list(v),
+            "port" => c.port = v,
+            "protocol" => c.protocol = v,
+            "timeout" => c.timeout = v,
+            "file" => c.file = v,
+            "json" => c.json_output = on,
+            "metrics" => c.metrics = on,
+            "exporter" => c.exporter = on,
+            "metrics-port" => c.metrics_port = n,
+            "check-interval" => c.check_interval = v,
+            "workers" => c.workers = n,
+            "ping-interval" => c.ping_interval = v,
+            "group" => c.group_name = v,
+            "warn-threshold" => c.warning_threshold = v,
+            "crit-threshold" => c.critical_threshold = v,
+            "retry-count" => c.retry_count = n,
+            "retry-delay" => c.retry_delay = v,
+            "log-level" => c.log_level = v,
+            "log-format" => c.log_format = v,
+            "reload-interval" => c.reload_interval = v,
+            "resolve-interval" => c.resolve_interval = v,
+            "discover-nodes" => c.discover_nodes = v,
+            "discover-exclude-self" => c.discover_exclude_self = on,
+            "discovery-interval" => c.discovery_interval = v,
+            _ => {},
+        }
+    }
+}
+
+/// Splits a comma-separated flag value and drops empty entries. Commas inside double quotes or a
+/// `{label}` block do not split.
+pub fn split_list(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let depth: u64 = 0
+    let quoted = false
+    let escaped = false
+    let from: u64 = 0
+    for i in 0..s.len() + 1 {
+        let c = if i < s.len() { s.byte(i) } else { ',' }
+        if i < s.len() {
+            if escaped {
+                escaped = false
+                continue
+            }
+            if quoted && c == '\\' {
+                escaped = true
+                continue
+            }
+            if c == '"' { quoted = !quoted }
+            if !quoted && c == '{' { depth += 1 }
+            if !quoted && c == '}' && depth > 0 { depth -= 1 }
+            if quoted || depth > 0 || c != ',' { continue }
+        }
+        let v = s[from..i].trim()
+        if !v.is_empty() { out.push(v.clone()) }
+        from = i + 1
+    }
+    out
+}

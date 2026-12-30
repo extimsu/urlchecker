@@ -1,0 +1,161 @@
+/// Finds targets in Kubernetes: every node's InternalIP, listed from the API server with the pod's
+/// service account.
+namespace urlchecker.discovery
+
+priv const SA_DIR: str = "/var/run/secrets/kubernetes.io/serviceaccount"
+priv const PAGE_LIMIT: u64 = 500
+/// A page of 500 nodes with long image lists is a few megabytes.
+priv const MAX_PAGE: u64 = 67_108_864
+priv const TIMEOUT: u64 = 30_000_000_000
+
+pub struct Options {
+    /// Ping every node.
+    pub icmp: bool = false
+    /// And connect to these ports on it.
+    pub ports: Vec<str> = []
+    /// Skipped: usually the node the pod runs on.
+    pub exclude_node: str = ""
+    pub interval: i64 = 0
+}
+
+/// Where the API is and how to get in; the in-cluster defaults, except in tests.
+pub struct Access { pub server: str, pub token_file: str, pub ca_file: str }
+
+/// Reads "icmp", "tcp:10250", or both separated by commas.
+pub fn parse_spec(spec: str) -> Options fails { urlchecker.Error } {
+    let o = Options {}
+    for raw in std.text.lower(spec).split(",") {
+        let part = raw.trim().clone()
+        if part.is_empty() { continue }
+        if part == "icmp" {
+            o.icmp = true
+        } else if part.starts_with("tcp:") {
+            let n = std.num.parse_u16(part[4..part.len()].clone()) ?? 0
+            if n == 0 { fail urlchecker.Error { msg: "discover nodes: invalid port in \"$part\"" } }
+            if !o.ports.contains("$n") { o.ports.push("$n") }
+        } else {
+            fail urlchecker.Error { msg: "discover nodes: \"$part\": want icmp or tcp:<port>" }
+        }
+    }
+    if !o.icmp && o.ports.is_empty() { fail urlchecker.Error { msg: "discover nodes: nothing to check; want icmp and/or tcp:<port>" } }
+    o
+}
+
+pub fn in_cluster() -> Access needs { std.sys.Env } fails { urlchecker.Error } {
+    let host = std.sys.Env.var("KUBERNETES_SERVICE_HOST") ?? ""
+    let port = std.sys.Env.var("KUBERNETES_SERVICE_PORT") ?? ""
+    if host.is_empty() || port.is_empty() {
+        fail urlchecker.Error { msg: "not in a Kubernetes pod: KUBERNETES_SERVICE_HOST and KUBERNETES_SERVICE_PORT are unset" }
+    }
+    Access { server: "https://${urlchecker.target.join_host_port(host, port)}", token_file: "$SA_DIR/token", ca_file: "$SA_DIR/ca.crt" }
+}
+
+/// One page of nodes: the names with their address, and the `continue` token ("" on the last page).
+pub fn parse_page(body: [u8]) -> (Vec<(str, str)>, str) fails { urlchecker.Error } {
+    parse(body) catch { e => fail urlchecker.Error { msg: "list nodes: invalid JSON: ${e.format()}" } }
+}
+
+priv fn parse(body: [u8]) -> (Vec<(str, str)>, str) fails { std.json.Bad } {
+    let root = std.json.Cursor.new(body)
+    let next = if root.opt_field("metadata")? is .Some(m) { m.opt_str("continue")? ?? "" } else { "" }
+    let out: Vec<(str, str)> = []
+    if root.opt_field("items")? is .Some(found) {
+        let items = found
+        while items.next_elem()? is .Some(node) {
+            let name = node.field("metadata")?.field("name")?.as_str()?
+            let ip = internal_ip(node)?
+            if !ip.is_empty() { out.push((name, ip)) }
+        }
+    }
+    (out, next)
+}
+
+/// The node's InternalIP, IPv4 first on dual-stack nodes; "" when it has none.
+/// ponytail: one address per node; add per-family targets if IPv6 node paths need their own probes.
+priv fn internal_ip(node: std.json.Cursor) -> str fails { std.json.Bad } {
+    let v6 = ""
+    let .Some(status) = node.opt_field("status")? else { return "" }
+    let .Some(found) = status.opt_field("addresses")? else { return "" }
+    let addrs = found
+    while addrs.next_elem()? is .Some(addr) {
+        if (addr.opt_str("type")? ?? "") != "InternalIP" { continue }
+        let text = addr.opt_str("address")? ?? ""
+        if (try std.sys.IpAddr.parse(text)) is .Ok(ip) {
+            if ip is .V4(_) { return text }
+            if v6.is_empty() { v6 = text }
+        }
+    }
+    v6
+}
+
+/// Lists the nodes once and returns their targets, labelled {target_node="<name>"}.
+pub fn nodes(o: Options, access: Access, trust: urlchecker.probe.Trust) -> Vec<urlchecker.target.Target>
+    needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.Fs, urlchecker.native.C } fails { urlchecker.Error } {
+    let out: Vec<urlchecker.target.Target> = []
+    let next = ""
+    loop {
+        // Read the token every time: projected tokens rotate.
+        let token = std.sys.Fs.read_text(access.token_file) catch { _ => fail urlchecker.Error { msg: "service-account token: cannot read ${access.token_file}" } }
+        let bearer = token.trim().clone()
+        // It goes into a header: a line break in it would start another one.
+        for i in 0..bearer.len() { if bearer.byte(i) <= ' ' || bearer.byte(i) >= 127 { fail urlchecker.Error { msg: "service-account token: malformed" } } }
+        let url = "${access.server}/api/v1/nodes?limit=$PAGE_LIMIT"
+        if !next.is_empty() {
+            url.push("&continue=")
+            std.enc.push_percent(mut url, next, .Component)
+        }
+        let r = urlchecker.probe.get(url, "Authorization: Bearer $bearer\r\nAccept: application/json\r\n", trust, TIMEOUT, MAX_PAGE) catch {
+            urlchecker.Error { msg } => fail urlchecker.Error { msg: "list nodes: $msg" },
+        }
+        if r.0 != 200 { fail urlchecker.Error { msg: "list nodes: HTTP ${r.0} (the service account needs list on nodes)" } }
+        let page = parse_page(r.1.view_of())?
+        for n in page.0 {
+            if n.0 == o.exclude_node { continue }
+            let labels = [urlchecker.target.Label { name: "target_node", value: n.0.clone() }].to_vec()
+            if o.icmp { out.push(urlchecker.target.Target { protocol: "icmp", host: n.1.clone(), labels: labels.clone() }) }
+            for p in o.ports { out.push(urlchecker.target.Target { protocol: "tcp", host: n.1.clone(), port: p.clone(), labels: labels.clone() }) }
+        }
+        next = page.1.clone()
+        if next.is_empty() { break }
+    }
+    out.sort_by({ a, b => std.text.cmp(a.key(), b.key()) })
+    out
+}
+
+/// Lists the nodes every interval and applies a change. A failed list keeps the last targets.
+/// `access` is read once, by the main thread: reading the environment is not thread-safe.
+pub fn watch(o: Options, access: Result<Access, urlchecker.Error>, state: std.sync.Shared<std.sync.Mutex<urlchecker.exporter.State>>)
+    needs { std.tasks.Tasks, std.Log, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.Fs, urlchecker.native.C } {
+    let last: Option<Vec<urlchecker.target.Target>> = .None
+    let ca: Vec<u8> = []
+    let trust = urlchecker.probe.Trust.Missing { msg: "not loaded" }
+    loop {
+        match (try list_once(o, access, mut ca, mut trust)) {
+            .Err(e) => {
+                std.sync.Shared.with_mutex(state, { mut st => st.store.inc(.DiscoveryErrors, "") })
+                std.Log.error("node discovery failed, keeping the last targets", [.Str("error", e.msg)])
+            },
+            .Ok(ts) => {
+                let same = if last is .Some(l) { l == ts } else { false }
+                if !same {
+                    urlchecker.exporter.set_discovered(state, ts)
+                    std.Log.info("node discovery", [.Uint("targets", ts.len())])
+                    last = .Some(ts)
+                }
+            },
+        }
+        if (try std.tasks.sleep(std.time.Duration { ns: o.interval })).is_err() { return }
+    }
+}
+
+priv fn list_once(o: Options, found: Result<Access, urlchecker.Error>, mut ca: Vec<u8>, mut trust: urlchecker.probe.Trust) -> Vec<urlchecker.target.Target>
+    needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.Fs, urlchecker.native.C } fails { urlchecker.Error } {
+    let access = match found { .Ok(a) => a.clone(), .Err(e) => fail e.clone() }
+    let pem = std.sys.Fs.read(access.ca_file) catch { _ => fail urlchecker.Error { msg: "cluster CA: cannot read ${access.ca_file}" } }
+    if pem != ca || trust is .Missing { .. } {
+        let roots = urlchecker.native.Roots.from_pem(pem) catch { urlchecker.Error { msg } => fail urlchecker.Error { msg: "cluster CA ${access.ca_file}: $msg" } }
+        trust = .Ready { roots }
+        ca = pem.clone()
+    }
+    nodes(o, access, trust)?
+}

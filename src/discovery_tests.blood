@@ -1,0 +1,21 @@
+namespace urlchecker.discovery
+
+test "the spec" {
+    let o = parse_spec(" ICMP, tcp:10250,tcp:22,tcp:22")?
+    assert o.icmp && o.ports == ["10250", "22"]
+    for s in ["", ",", "udp:53", "tcp:", "tcp:0", "tcp:70000", "tcp:x"] { assert (try parse_spec(s)).is_err() }
+}
+
+test "a page of nodes" {
+    let page = parse_page(r#"{"kind":"NodeList","metadata":{"continue":"abc"},"items":[
+        {"metadata":{"name":"dual"},"status":{"addresses":[{"type":"InternalIP","address":"fd00::1"},{"type":"InternalIP","address":"10.0.0.1"}]}},
+        {"metadata":{"name":"six"},"status":{"addresses":[{"type":"Hostname","address":"six"},{"type":"InternalIP","address":"fd00::2"}]}},
+        {"metadata":{"name":"none"},"status":{"addresses":[{"type":"ExternalIP","address":"1.1.1.1"},{"type":"InternalIP","address":"bogus"}]}},
+        {"metadata":{"name":"new"}}]}"#)?
+    assert page.0 == [("dual", "10.0.0.1"), ("six", "fd00::2")]
+    assert page.1 == "abc"
+    assert parse_page("{\"items\":null}")?.0.is_empty()
+    for bad in ["", "<html>", "{\"items\":[{}]}", "{\"items\":[{\"metadata\":{\"name\":1}}]}", "{\"items\":["] {
+        assert (try parse_page(std.bytes.of_str(bad))).is_err()
+    }
+}

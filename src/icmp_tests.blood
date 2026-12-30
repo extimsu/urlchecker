@@ -1,0 +1,47 @@
+namespace urlchecker.icmp
+
+test "an echo request has a valid checksum" {
+    for size in [0u64, 1, 9, 56, 1472] {
+        let p = echo_request(false, 0xbeef, 7, payload(size))
+        assert checksum(p) == 0
+        assert p[0] == 8 && p[1] == 0
+        assert p.len() == 8 + (if size == 0 { 10 } else { size })
+    }
+    // RFC 1071, section 3.
+    assert checksum([0x00, 0x01, 0xf2, 0x03, 0xf4, 0xf5, 0xf6, 0xf7]) == 0x220d
+    assert echo_request(true, 1, 2, [])[0] == 128
+}
+
+priv fn reply(v6: bool, id: u16, seq: u16) -> Vec<u8> {
+    let p = echo_request(v6, id, seq, payload(0))
+    p[0] = if v6 { 129 } else { 0 }
+    p
+}
+
+test "only the reply to this request counts" {
+    assert answers(false, .Some(5), 9, reply(false, 5, 9))
+    assert !answers(false, .Some(5), 8, reply(false, 5, 9))
+    assert !answers(false, .Some(6), 9, reply(false, 5, 9))
+    // The kernel rewrites the ID on a datagram socket.
+    assert answers(false, .None, 9, reply(false, 5, 9))
+    assert answers(true, .Some(5), 9, reply(true, 5, 9))
+    // Our own request, looped back.
+    assert !answers(false, .Some(5), 9, echo_request(false, 5, 9, []))
+    assert !answers(true, .Some(5), 9, reply(false, 5, 9))
+}
+
+test "an IPv4 header is skipped" {
+    let packet: Vec<u8> = Vec.filled(20, 0)
+    packet[0] = 0x45
+    for b in reply(false, 5, 9) { packet.push(b) }
+    assert answers(false, .Some(5), 9, packet)
+}
+
+test "short and random packets are not replies and never trap" (seed: u64, mut t: std.Tape) {
+    for _ in 0..200 {
+        let p: Vec<u8> = []
+        for _ in 0..t.pick(64) { p.push(t.pick(256).to_u8()) }
+        assert !answers(false, .Some(0xabcd), 0x1234, p) || p.len() >= 8
+        assert !answers(true, .Some(0xabcd), 0x1234, p) || p.len() >= 8
+    }
+}

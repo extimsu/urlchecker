@@ -1,0 +1,199 @@
+/// One-shot checks: every target once, with retries, printed for people or as JSON.
+namespace urlchecker.cli
+
+/// Concurrent checks.
+/// ponytail: fixed bound; make it a flag if someone checks thousands of targets at once.
+priv const MAX_PARALLEL: u64 = 32
+
+pub struct Options {
+    /// Nanoseconds.
+    pub timeout: i64
+    pub warn: i64
+    pub crit: i64
+    pub retries: i64
+    pub retry_delay: i64
+    pub json: bool
+}
+
+/// The result of one target.
+pub struct Checked {
+    pub target: urlchecker.target.Target
+    pub outcome: urlchecker.probe.Outcome
+    /// With retries.
+    pub seconds: f64
+    pub retries: u64
+}
+
+/// The wait before retry `attempt`: the delay doubled each time, ±10%, capped at half the timeout.
+/// `jitter` is from 0 to 1.
+pub fn backoff(delay: i64, timeout: i64, attempt: i64, jitter: f64) -> i64 {
+    // Past the timeout the result no longer depends on the exact value, so stop doubling there.
+    // The caps keep the doubling and the jitter from overflowing.
+    let limit = std.num.min(timeout, std.i64.MAX / 4)
+    let d = std.num.min(delay, std.i64.MAX / 4)
+    let n: i64 = 0
+    while n < attempt && d <= limit {
+        d = d * 2
+        n += 1
+    }
+    d += (d.to_f64() * 0.1 * (jitter * 2.0 - 1.0)).to_i64()
+    if d > limit { limit / 2 } else { d }
+}
+
+priv fn jitter() -> f64 needs { std.sys.Random } {
+    let r = std.sys.Random.bytes(2) ?? [128, 0]
+    std.bytes.load_u16_be(r, 0).to_f64() / 65_535.0
+}
+
+priv fn check_one(t: urlchecker.target.Target, o: Options, trust: urlchecker.probe.Trust) -> Checked
+    needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.Fs, urlchecker.native.C } {
+    let start = std.sys.Clock.now()
+    let retries: u64 = 0
+    let r = urlchecker.probe.check(t, o.timeout, trust)
+    while !r.ok() && retries.to_i64() < o.retries {
+        let wait = backoff(o.retry_delay, o.timeout, retries.to_i64(), jitter())
+        retries += 1
+        if (try std.tasks.sleep(std.time.Duration { ns: wait })).is_err() { break }
+        r = urlchecker.probe.check(t, o.timeout, trust)
+    }
+    Checked { target: t.clone(), outcome: r, seconds: urlchecker.probe.seconds(std.sys.Clock.now() - start), retries }
+}
+
+/// Checks every target, a bounded number at a time; the results are in input order.
+pub fn check_all(targets: Vec<urlchecker.target.Target>, o: Options, trust: urlchecker.probe.Trust) -> Vec<Checked>
+    needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.Fs, urlchecker.native.C } {
+    std.tasks.for_n_bounded(targets.len(), MAX_PARALLEL, { i => check_one(targets[i], o, trust) })
+}
+
+pub fn record(mut s: urlchecker.store.Store, results: Vec<Checked>) {
+    for r in results {
+        let key = urlchecker.store.check_key(r.target.metric_name(), r.target.protocol)
+        for _ in 0..r.retries { s.inc(.Retries, key) }
+        s.record(r.target, r.outcome, r.seconds)
+    }
+    for g in groups(results) {
+        let c = count(results, g)
+        s.group(g, c.0, c.1)
+    }
+}
+
+/// The groups, in order of first appearance.
+pub fn groups(results: Vec<Checked>) -> Vec<str> {
+    let out: Vec<str> = []
+    for r in results { if !r.target.group.is_empty() && !out.contains(r.target.group) { out.push(r.target.group.clone()) } }
+    out
+}
+
+/// How many targets of a group there are, and how many are up.
+priv fn count(results: Vec<Checked>, group: str) -> (u64, u64) {
+    let total: u64 = 0
+    let up: u64 = 0
+    for r in results {
+        if r.target.group == group {
+            total += 1
+            if r.outcome.ok() { up += 1 }
+        }
+    }
+    (total, up)
+}
+
+/// The line for people.
+pub fn line(r: Checked, o: Options) -> str {
+    let name = r.target.metric_name()
+    let secs = std.text.fmt_f64_fixed(r.seconds, 3)
+    if !r.outcome.ok() { return "😿 [-] [${r.target.protocol}]  $name (${secs}s) ${r.outcome.error}" }
+    let light = if r.seconds > urlchecker.duration.seconds(o.crit) { "🔴" } else if r.seconds > urlchecker.duration.seconds(o.warn) { "🟡" } else { "🟢" }
+    let detail = if r.outcome.http is .Some(h) { " HTTP ${h.status}" } else if r.target.protocol == "dns" { " [${std.text.join(r.outcome.answers, " ")}]" } else { "" }
+    "$light [+] [${r.target.protocol}]  $name (${secs}s)$detail"
+}
+
+/// One result as a JSON object; `pad` is "" for one line, or the indentation of its fields.
+priv fn json_result(r: Checked, pad: str) -> str {
+    let fields = [
+        ("address", std.json.encode(r.target.host)),
+        ("port", std.json.encode(r.target.port)),
+        ("state", std.json.encode(if r.outcome.ok() { "Success" } else { "Failed" })),
+        ("response_time_seconds", "${r.seconds}"),
+    ].to_vec()
+    if !r.target.group.is_empty() { fields.push(("group", std.json.encode(r.target.group))) }
+    json_object(fields, pad)
+}
+
+priv fn json_object(fields: Vec<(str, str)>, pad: str) -> str {
+    let out = "{"
+    let first = true
+    for f in fields {
+        if !first { out.push(",") }
+        first = false
+        if !pad.is_empty() { out.push("\n$pad") }
+        out.push("\"${f.0}\":")
+        if !pad.is_empty() { out.push(" ") }
+        out.push(f.1)
+    }
+    if !pad.is_empty() { out.push("\n${pad[0..pad.len() - 2]}") }
+    out.push("}")
+    out
+}
+
+priv fn json_list(items: Vec<str>, pad: str) -> str { "[\n$pad${std.text.join(items, ",\n$pad")}\n${pad[0..pad.len() - 2]}]" }
+
+/// Every result, grouped, with a summary.
+pub fn nested_json(results: Vec<Checked>) -> str {
+    let top: Vec<(str, str)> = []
+    let healthy: u64 = 0
+    let names = groups(results)
+    let objects: Vec<str> = []
+    for g in names {
+        let c = count(results, g)
+        if c.0 == c.1 { healthy += 1 }
+        let urls: Vec<str> = []
+        for r in results { if r.target.group == g { urls.push(json_result(r, "          ")) } }
+        objects.push(json_object([
+            ("group_name", std.json.encode(g)),
+            ("is_healthy", "${c.0 == c.1}"),
+            ("total_urls", "${c.0}"),
+            ("healthy_urls", "${c.1}"),
+            ("unhealthy_urls", "${c.0 - c.1}"),
+            ("urls", json_list(urls, "        ")),
+        ], "      "))
+    }
+    if !objects.is_empty() { top.push(("groups", json_list(objects, "    "))) }
+    let loose: Vec<str> = []
+    for r in results { if r.target.group.is_empty() { loose.push(json_result(r, "      ")) } }
+    if !loose.is_empty() { top.push(("ungrouped_urls", json_list(loose, "    "))) }
+    let up: u64 = 0
+    for r in results { if r.outcome.ok() { up += 1 } }
+    top.push(("summary", json_object([
+        ("total_groups", "${names.len()}"),
+        ("healthy_groups", "$healthy"),
+        ("unhealthy_groups", "${names.len() - healthy}"),
+        ("total_urls", "${results.len()}"),
+        ("healthy_urls", "$up"),
+        ("unhealthy_urls", "${results.len() - up}"),
+    ], "    ")))
+    json_object(top, "  ")
+}
+
+/// Everything one round of checks prints.
+pub fn report(results: Vec<Checked>, o: Options) -> str {
+    let out = ""
+    for r in results {
+        out.push(if o.json { json_result(r, "") } else { line(r, o) })
+        out.push("\n")
+    }
+    let names = groups(results)
+    if !names.is_empty() {
+        out.push("\n=== Group Health Summary ===\n")
+        for g in names {
+            let c = count(results, g)
+            out.push("${if c.0 == c.1 { "🟢" } else { "🔴" }} Group '$g': ${c.1}/${c.0} URLs healthy\n")
+        }
+    }
+    if o.json { out.push("\n=== Nested Group Structure ===\n${nested_json(results)}\n") }
+    out
+}
+
+pub fn all_up(results: Vec<Checked>) -> bool {
+    for r in results { if !r.outcome.ok() { return false } }
+    true
+}

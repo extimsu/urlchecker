@@ -1,0 +1,94 @@
+namespace urlchecker.config
+
+priv const YAML: str = """
+urls:
+  - "example.com"
+  - "test.com"
+port: "443"
+protocol: "tcp"
+timeout: "10s"
+metrics: true
+metrics_port: 9091
+exporter: true
+workers: 10
+warning_threshold: "200ms"
+critical_threshold: "500ms"
+retry_count: 5
+retry_delay: "2s"
+circuit_breaker_threshold: 3
+circuit_breaker_timeout: "30s"
+groups:
+  web:
+    urls:
+      - "web1.com"
+      - "web2.com"
+    warning_threshold: "100ms"
+    retry_count: 3
+  api:
+    urls:
+      - "api1.com"
+"""
+
+priv const JSON: str = "{\n\t\"urls\": [\"example.com\", \"test.com\"],\n\t\"port\": \"443\", \"protocol\": \"tcp\", \"timeout\": \"10s\",\n\t\"metrics\": true, \"metrics_port\": 9091, \"exporter\": true, \"workers\": 10,\n\t\"warning_threshold\": \"200ms\", \"critical_threshold\": \"500ms\",\n\t\"retry_count\": 5, \"retry_delay\": \"2s\",\n\t\"circuit_breaker_threshold\": 3, \"circuit_breaker_timeout\": \"30s\",\n\t\"groups\": {\n\t\t\"web\": {\"urls\": [\"web1.com\", \"web2.com\"], \"warning_threshold\": \"100ms\", \"retry_count\": 3},\n\t\t\"api\": {\"urls\": [\"api1.com\"]}\n\t}\n}\n"
+
+test "YAML and JSON load the same settings" {
+    for text in [YAML, JSON] {
+        let c = parse(text)?
+        assert c.urls == ["example.com", "test.com"]
+        assert c.port == "443" && c.protocol == "tcp" && c.timeout == "10s"
+        assert c.metrics && c.metrics_port == 9091 && c.exporter && c.workers == 10
+        assert c.warning_threshold == "200ms" && c.critical_threshold == "500ms"
+        assert c.retry_count == 5 && c.retry_delay == "2s"
+        assert c.groups.len() == 2
+        assert c.groups[0].name == "api" && c.groups[0].urls == ["api1.com"]
+        assert c.groups[1].name == "web" && c.groups[1].urls == ["web1.com", "web2.com"]
+        assert c.deprecated_keys() == ["circuit_breaker_threshold", "circuit_breaker_timeout", "groups.web overrides"]
+        // Keys the file leaves out keep their defaults.
+        assert c.check_interval == "30s" && c.log_level == "info"
+    }
+}
+
+test "defaults, and an empty file keeps them" {
+    for text in ["", "# nothing\n", "{}"] {
+        let c = parse(text)?
+        assert c.port == "80" && c.protocol == "tcp" && c.timeout == "5s"
+        assert c.metrics_port == 9090 && c.workers == 5 && c.retry_count == 3
+        assert c.warning_threshold == "500ms" && c.critical_threshold == "1s" && c.retry_delay == "1s"
+        assert c.deprecated_keys().is_empty()
+    }
+}
+
+test "an unquoted port is text, and YAML 1.1 booleans still work" {
+    let c = parse("port: 443\nmetrics: yes\nexporter: off\n")?
+    assert c.port == "443" && c.metrics && !c.exporter
+}
+
+test "anchors work and merge keys are refused aloud" {
+    let c = parse("groups:\n  a:\n    urls: &u [\"x:1\"]\n  b:\n    urls: *u\n")?
+    assert c.groups[1].urls == ["x:1"]
+    assert (try parse("a: &x {port: \"1\"}\n<<: *x\n")).is_err()
+}
+
+test "bad settings are refused" {
+    for text in [
+        "timeout: invalid", "timeout: -1s", "metrics_port: 70000", "metrics_port: 0", "workers: 0", "workers: 101",
+        "retry_count: 15", "retry_count: -1", "retry_count: many", "metrics: \"maybe\"", "urls: example.com", "urls: [[a]]",
+        "log_level: loud", "log_format: xml", "groups: [a]", "groups: {a: 1}", "- a\n- b", "port: 1\nport: 2", "urls: [", "a: *missing",
+    ] {
+        assert (try parse(text)).is_err()
+    }
+}
+
+test "the shipped example loads" {
+    provide { std.sys.SystemFs } {
+        let c = load("example-config.yaml")?
+        assert c.exporter && c.groups.len() == 2
+    }
+}
+
+test "a missing file is named" {
+    provide { std.sys.MemFs } {
+        let msg = try { let _ = load("nope.yaml")?; "" } catch { urlchecker.Error { msg } => msg.clone() }
+        assert msg.contains("nope.yaml")
+    }
+}

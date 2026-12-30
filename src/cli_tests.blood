@@ -1,0 +1,13 @@
+namespace urlchecker.cli
+
+test "backoff doubles, jitters by 10% and stays within the timeout" {
+    let ms = urlchecker.duration.MS
+    assert backoff(100 * ms, 5000 * ms, 0, 0.5) == 100 * ms
+    assert backoff(100 * ms, 5000 * ms, 2, 0.5) == 400 * ms
+    assert backoff(100 * ms, 5000 * ms, 0, 1.0) == 110 * ms
+    assert backoff(100 * ms, 5000 * ms, 0, 0.0) == 90 * ms
+    assert backoff(100 * ms, 300 * ms, 2, 0.5) == 150 * ms
+    // The largest values a flag can give must not overflow.
+    assert backoff(std.i64.MAX, std.i64.MAX, 1_000_000, 0.5) > 0
+    assert backoff(0, 5000 * ms, 60, 0.5) == 0
+}

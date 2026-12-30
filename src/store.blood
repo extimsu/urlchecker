@@ -1,0 +1,301 @@
+/// The Prometheus metrics. A series is stored under its rendered label text, so every family,
+/// `urlchecker_target_info` with its own label names per target included, works the same way.
+namespace urlchecker.store
+
+@derive(Eq)
+pub enum Kind { Counter, Gauge, Histogram }
+
+/// Every family, in the order the exposition lists them: by name.
+@derive(Eq)
+pub enum Family {
+    BuildInfo
+    CheckDuration
+    ReloadTime
+    ReloadOk
+    Status
+    DiscoveryErrors
+    DiscoveryTargets
+    DnsAnswers
+    Failed
+    GroupHealth
+    GroupHealthy
+    GroupTotal
+    HttpPhase
+    HttpRedirects
+    HttpStatus
+    HttpVersion
+    IcmpRequests
+    IcmpRtt
+    ResponseTime
+    Retries
+    TargetInfo
+    CertExpiry
+    Checks
+}
+
+priv struct Info { priv id: Family, priv name: str, priv kind: Kind, priv help: str }
+
+priv fn families() -> Vec<Info> {
+    [
+        Info { id: .BuildInfo, name: "build_info", kind: .Gauge, help: "Build information, always 1" },
+        Info { id: .CheckDuration, name: "check_duration_seconds", kind: .Histogram, help: "Total time spent on URL health checks in seconds" },
+        Info { id: .ReloadTime, name: "config_last_reload_success_timestamp_seconds", kind: .Gauge, help: "Unix time of the last successful load of the config and target files" },
+        Info { id: .ReloadOk, name: "config_last_reload_successful", kind: .Gauge, help: "Whether the last reload of the config and target files succeeded (1) or failed (0)" },
+        Info { id: .Status, name: "current_status", kind: .Gauge, help: "Current status of URL health checks (1 = up, 0 = down)" },
+        Info { id: .DiscoveryErrors, name: "discovery_errors_total", kind: .Counter, help: "Failed Kubernetes node discovery runs" },
+        Info { id: .DiscoveryTargets, name: "discovery_targets", kind: .Gauge, help: "Targets found by Kubernetes node discovery" },
+        Info { id: .DnsAnswers, name: "dns_answers", kind: .Gauge, help: "Number of answers the last DNS lookup returned" },
+        Info { id: .Failed, name: "failed_checks", kind: .Counter, help: "Total number of failed URL health checks" },
+        Info { id: .GroupHealth, name: "group_health", kind: .Gauge, help: "Health status of URL groups (1 = healthy, 0 = unhealthy)" },
+        Info { id: .GroupHealthy, name: "group_healthy_urls", kind: .Gauge, help: "Number of healthy URLs in each group" },
+        Info { id: .GroupTotal, name: "group_total_urls", kind: .Gauge, help: "Total number of URLs in each group" },
+        Info { id: .HttpPhase, name: "http_phase_duration_seconds", kind: .Gauge, help: "Duration of each phase of the last HTTP request: dns, connect, tls, processing (to the first byte), transfer" },
+        Info { id: .HttpRedirects, name: "http_redirects", kind: .Gauge, help: "Redirects followed by the last HTTP request" },
+        Info { id: .HttpStatus, name: "http_status_code", kind: .Gauge, help: "Status code of the last HTTP response (0 when there was none)" },
+        Info { id: .HttpVersion, name: "http_version", kind: .Gauge, help: "HTTP version of the last response, e.g. 1.1 or 2" },
+        Info { id: .IcmpRequests, name: "icmp_requests_total", kind: .Counter, help: "ICMP echo requests sent" },
+        Info { id: .IcmpRtt, name: "icmp_response_duration_seconds", kind: .Histogram, help: "ICMP echo round-trip time in seconds" },
+        Info { id: .ResponseTime, name: "response_time_seconds", kind: .Histogram, help: "Response time in seconds for URL health checks" },
+        Info { id: .Retries, name: "retry_attempts_total", kind: .Counter, help: "Total number of retry attempts for URL health checks" },
+        Info { id: .TargetInfo, name: "target_info", kind: .Gauge, help: "Target labels from the target list, always 1. Join on target (= url or host) to add them to other series." },
+        Info { id: .CertExpiry, name: "tls_cert_expiry_timestamp_seconds", kind: .Gauge, help: "Unix time when the earliest-expiring certificate the HTTPS server sent expires" },
+        Info { id: .Checks, name: "total_checks", kind: .Counter, help: "Total number of URL health checks performed" },
+    ]
+}
+
+/// Bucket bounds with their `le` text. The text identifies a series, so it is written out rather
+/// than formatted: it must stay what earlier releases exported.
+priv const CHECK_BUCKETS: [(str, f64); 11] = [
+    ("0.005", 0.005), ("0.01", 0.01), ("0.025", 0.025), ("0.05", 0.05), ("0.1", 0.1), ("0.25", 0.25),
+    ("0.5", 0.5), ("1", 1.0), ("2.5", 2.5), ("5", 5.0), ("10", 10.0),
+]
+/// 50 µs to about 26 s, doubling, as in smokeping_prober.
+priv const ICMP_BUCKETS: [(str, f64); 20] = [
+    ("5e-05", 0.00005), ("0.0001", 0.0001), ("0.0002", 0.0002), ("0.0004", 0.0004), ("0.0008", 0.0008),
+    ("0.0016", 0.0016), ("0.0032", 0.0032), ("0.0064", 0.0064), ("0.0128", 0.0128), ("0.0256", 0.0256),
+    ("0.0512", 0.0512), ("0.1024", 0.1024), ("0.2048", 0.2048), ("0.4096", 0.4096), ("0.8192", 0.8192),
+    ("1.6384", 1.6384), ("3.2768", 3.2768), ("6.5536", 6.5536), ("13.1072", 13.1072), ("26.2144", 26.2144),
+]
+
+priv fn buckets(f: Family) -> Vec<(str, f64)> {
+    if f is .IcmpRtt { ICMP_BUCKETS.to_vec() } else { CHECK_BUCKETS.to_vec() }
+}
+
+pub struct Series {
+    /// Counter or gauge value; the sum of a histogram.
+    pub value: f64 = 0.0
+    pub count: u64 = 0
+    /// Observations per bucket, not cumulative.
+    priv counts: Vec<u64> = []
+}
+
+pub struct Store { priv series: Vec<std.BTreeMap<str, Series>> }
+
+pub fn Store.new() -> Store {
+    let s = Store { series: [] }
+    for _ in families() { s.series.push(std.BTreeMap.new()) }
+    // These exist from the start, so that a rate() over them has a zero to begin with.
+    s.set(.DiscoveryErrors, "", 0.0)
+    s.set(.DiscoveryTargets, "", 0.0)
+    s.set(.ReloadOk, "", 0.0)
+    s.set(.ReloadTime, "", 0.0)
+    s
+}
+
+priv fn index(f: Family) -> u64 {
+    let i: u64 = 0
+    for info in families() {
+        if info.id == f { return i }
+        i += 1
+    }
+    i
+}
+
+/// Changes one series, creating it at zero.
+priv fn Store.update(mut s: Store, f: Family, key: str, change: (mut Series) -> ()) {
+    let i = index(f)
+    let v = s.series[i].remove(key) ?? Series {}
+    change(mut v)
+    s.series[i].insert(key.clone(), v)
+}
+
+pub fn Store.set(mut s: Store, f: Family, key: str, value: f64) { s.update(f, key, { mut v => v.value = value }) }
+
+pub fn Store.inc(mut s: Store, f: Family, key: str) { s.update(f, key, { mut v => v.value += 1.0 }) }
+
+/// Creates a series at zero if it does not exist.
+pub fn Store.touch(mut s: Store, f: Family, key: str) { s.update(f, key, { mut _v => {} }) }
+
+pub fn Store.observe(mut s: Store, f: Family, key: str, value: f64) {
+    let bounds = buckets(f)
+    s.update(f, key, { mut v =>
+        while v.counts.len() < bounds.len() { v.counts.push(0) }
+        for i in 0..bounds.len() {
+            if value <= bounds[i].1 {
+                v.counts[i] += 1
+                break
+            }
+        }
+        v.value += value
+        v.count += 1
+    })
+}
+
+pub fn Store.delete(mut s: Store, f: Family, key: str) { let _ = s.series[index(f)].remove(key) }
+
+/// Deletes every series whose label text starts with `prefix`.
+pub fn Store.delete_prefix(mut s: Store, f: Family, prefix: str) {
+    let i = index(f)
+    for k in s.series[i].keys_cloned() { if k.starts_with(prefix) { let _ = s.series[i].remove(k) } }
+}
+
+pub fn Store.clear(mut s: Store, f: Family) { s.series[index(f)].clear() }
+
+pub fn Store.get(s: Store, f: Family, key: str) -> Option<Series> { s.series[index(f)].get_cloned(key) }
+
+/// Label text: `a="1",b="2"`, sorted by name, values escaped.
+pub fn labels(pairs: Vec<(str, str)>) -> str {
+    let sorted = pairs.clone()
+    sorted.sort_by({ a, b => std.text.cmp(a.0, b.0) })
+    let out = ""
+    for p in sorted {
+        if !out.is_empty() { out.push(",") }
+        out.push(p.0)
+        out.push("=\"")
+        out.push(p.1.replace("\\", "\\\\").replace("\n", "\\n").replace("\"", "\\\""))
+        out.push("\"")
+    }
+    out
+}
+
+pub fn check_key(url: str, protocol: str) -> str { labels([("url", url.clone()), ("protocol", protocol.clone())]) }
+
+pub fn icmp_key(host: str, ip: str) -> str { labels([("host", host.clone()), ("ip", ip.clone())]) }
+
+/// Records one check of a target that is not pinged by the exporter.
+pub fn Store.record(mut s: Store, t: urlchecker.target.Target, o: urlchecker.probe.Outcome, seconds: f64) {
+    let name = t.metric_name()
+    let key = check_key(name, t.protocol)
+    s.inc(.Checks, key)
+    if !o.ok() { s.inc(.Failed, key) }
+    s.observe(.ResponseTime, key, seconds)
+    s.observe(.CheckDuration, key, seconds)
+    s.set(.Status, key, if o.ok() { 1.0 } else { 0.0 })
+
+    let url = labels([("url", name.clone())])
+    if o.http is .Some(h) {
+        s.set(.HttpStatus, url, h.status.to_f64())
+        s.set(.HttpVersion, url, h.version)
+        s.set(.HttpRedirects, url, h.redirects.to_f64())
+        for phase in PHASES {
+            let took = 0.0
+            for p in h.phases { if p.0 == phase { took = p.1 } }
+            s.set(.HttpPhase, labels([("url", name.clone()), ("phase", phase.clone())]), took)
+        }
+        if h.cert_expiry != 0 { s.set(.CertExpiry, url, h.cert_expiry.to_f64()) }
+    }
+    if t.protocol == "dns" { s.set(.DnsAnswers, url, o.answers.len().to_f64()) }
+}
+
+priv const PHASES: [str; 5] = ["dns", "connect", "tls", "processing", "transfer"]
+
+/// Removes every series of a target, so one that left the list does not keep reporting its last
+/// state.
+pub fn Store.forget(mut s: Store, t: urlchecker.target.Target) {
+    let name = t.metric_name()
+    if t.protocol == "icmp" {
+        let prefix = "${labels([("host", name.clone())])},"
+        s.delete_prefix(.IcmpRequests, prefix)
+        s.delete_prefix(.IcmpRtt, prefix)
+        return
+    }
+    let key = check_key(name, t.protocol)
+    for f in [Family.Checks, Family.Failed, Family.ResponseTime, Family.CheckDuration, Family.Status, Family.Retries] { s.delete(f, key) }
+    let url = labels([("url", name.clone())])
+    for f in [Family.HttpStatus, Family.HttpVersion, Family.HttpRedirects, Family.CertExpiry, Family.DnsAnswers] { s.delete(f, url) }
+    for phase in PHASES { s.delete(.HttpPhase, labels([("url", name.clone()), ("phase", phase.clone())])) }
+}
+
+/// Sets the metrics of one group; a group without targets has none.
+pub fn Store.group(mut s: Store, group: str, total: u64, healthy: u64) {
+    let key = labels([("group", group.clone())])
+    if total == 0 {
+        for f in [Family.GroupHealth, Family.GroupTotal, Family.GroupHealthy] { s.delete(f, key) }
+        return
+    }
+    s.set(.GroupHealth, key, if healthy == total { 1.0 } else { 0.0 })
+    s.set(.GroupTotal, key, total.to_f64())
+    s.set(.GroupHealthy, key, healthy.to_f64())
+}
+
+/// Replaces the targets on `urlchecker_target_info`.
+pub fn Store.target_info(mut s: Store, targets: Vec<urlchecker.target.Target>) {
+    s.clear(.TargetInfo)
+    for t in targets {
+        let pairs = [("protocol", t.protocol.clone()), ("target", t.metric_name())].to_vec()
+        for l in t.labels { pairs.push((l.name.clone(), l.value.clone())) }
+        s.set(.TargetInfo, labels(pairs), 1.0)
+    }
+}
+
+/// OpenMetrics writes floats with a point: `1.0`.
+priv fn number(x: f64, open_metrics: bool) -> str {
+    if x > -1e15 && x < 1e15 && x == x.trunc() {
+        let n = "${x.to_i64()}"
+        return if open_metrics { "$n.0" } else { n }
+    }
+    "$x"
+}
+
+priv fn sample(mut out: str, name: str, key: str, value: str) {
+    out.push(name)
+    if !key.is_empty() {
+        out.push("{")
+        out.push(key)
+        out.push("}")
+    }
+    out.push(" ")
+    out.push(value)
+    out.push("\n")
+}
+
+/// The exposition, in Prometheus text format or OpenMetrics.
+pub fn Store.render(s: Store, open_metrics: bool) -> str {
+    let out = ""
+    let at: u64 = 0
+    for info in families() {
+        let i = at
+        at += 1
+        if s.series[i].is_empty() { continue }
+        let name = "urlchecker_${info.name}"
+        let family = name.clone()
+        let kind = match info.kind { .Counter => "counter", .Gauge => "gauge", .Histogram => "histogram" }
+        if open_metrics && info.kind is .Counter {
+            // An OpenMetrics counter must end in _total; the two old names that do not are untyped.
+            if name.ends_with("_total") { family = name[0..name.len() - 6].clone() } else { kind = "unknown" }
+        }
+        out.push("# HELP $family ${info.help}\n# TYPE $family $kind\n")
+        let bounds = if info.kind is .Histogram { buckets(info.id) } else { [] }
+        for e in s.series[i].entries_cloned() {
+            let key = e.0.clone()
+            let v = e.1
+            if !(info.kind is .Histogram) {
+                sample(mut out, name, key, number(v.value, open_metrics))
+                continue
+            }
+            let sep = if key.is_empty() { "" } else { "," }
+            let total: u64 = 0
+            for b in 0..bounds.len() {
+                if b < v.counts.len() { total += v.counts[b] }
+                let le = bounds[b].0.clone()
+                if open_metrics && !le.contains(".") && !le.contains("e") { le = "$le.0" }
+                sample(mut out, "${name}_bucket", "$key${sep}le=\"$le\"", "$total")
+            }
+            sample(mut out, "${name}_bucket", "$key${sep}le=\"+Inf\"", "${v.count}")
+            sample(mut out, "${name}_sum", key, number(v.value, open_metrics))
+            sample(mut out, "${name}_count", key, "${v.count}")
+        }
+    }
+    if open_metrics { out.push("# EOF\n") }
+    out
+}

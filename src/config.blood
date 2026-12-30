@@ -1,0 +1,233 @@
+/// The config file: YAML or JSON (JSON is a subset of YAML, so one parser reads both).
+namespace urlchecker.config
+
+pub struct Group {
+    pub name: str
+    pub urls: Vec<str> = []
+    /// Whether a deprecated per-group override is set. They were never applied.
+    pub has_overrides: bool = false
+}
+
+/// Every setting. The defaults are the command line's.
+pub struct Config {
+    pub urls: Vec<str> = []
+    pub file: str = ""
+    pub port: str = "80"
+    pub protocol: str = "tcp"
+    pub timeout: str = "5s"
+    pub json_output: bool = false
+    pub metrics: bool = false
+    pub metrics_port: i64 = 9090
+    pub exporter: bool = false
+    pub check_interval: str = "30s"
+    pub workers: i64 = 5
+    pub ping_interval: str = "1s"
+    pub reload_interval: str = "30s"
+    pub resolve_interval: str = "1m"
+    pub group_name: str = ""
+    /// Sorted by name.
+    pub groups: Vec<Group> = []
+    pub warning_threshold: str = "500ms"
+    pub critical_threshold: str = "1s"
+    pub retry_count: i64 = 3
+    pub retry_delay: str = "1s"
+    pub discover_nodes: str = ""
+    pub discover_exclude_self: bool = false
+    pub discovery_interval: str = "30s"
+    pub log_level: str = "info"
+    pub log_format: str = "text"
+    /// Deprecated: the circuit breaker was removed in 0.3.0. The keys still parse.
+    pub circuit_breaker_threshold: i64 = 0
+    pub circuit_breaker_timeout: str = ""
+}
+
+/// Deprecated keys that are set, for a warning.
+pub fn Config.deprecated_keys(c: Config) -> Vec<str> {
+    let keys: Vec<str> = []
+    if c.circuit_breaker_threshold != 0 { keys.push("circuit_breaker_threshold") }
+    if !c.circuit_breaker_timeout.is_empty() { keys.push("circuit_breaker_timeout") }
+    for g in c.groups { if g.has_overrides { keys.push("groups.${g.name} overrides") } }
+    keys
+}
+
+/// A config file is small. The limits stop an alias bomb or a wrong path from eating the memory.
+priv fn yaml_options() -> yaml.Options {
+    yaml.Options {
+        max_depth: 32, max_nodes: 1_000_000, max_alias_expansions: 1000,
+        max_input_bytes: 16_777_216, allow_duplicate_keys: false, validate_aliases: true,
+    }
+}
+
+/// One mapping of the document, with the typed lookups the loader needs. A key that is absent or
+/// null keeps the default.
+priv struct Section { priv id: yaml.NodeId, priv at: str }
+
+priv fn child(doc: yaml.Doc, s: Section, key: str) -> Option<yaml.NodeId> {
+    let .Some(raw) = doc.get(s.id, key) else { return .None }
+    let .Some(id) = doc.resolve(raw) else { return .None }
+    if doc.is_null(id) { .None } else { .Some(id) }
+}
+
+priv fn wrong(s: Section, key: str, want: str) -> urlchecker.Error {
+    urlchecker.Error { msg: "${s.at}$key: want $want" }
+}
+
+priv fn get_str(doc: yaml.Doc, s: Section, key: str, mut out: str) fails { urlchecker.Error } {
+    let .Some(id) = child(doc, s, key) else { return }
+    let .Some(v) = doc.as_str(id) else { fail wrong(s, key, "text") }
+    out = v
+}
+
+priv fn get_int(doc: yaml.Doc, s: Section, key: str, mut out: i64) fails { urlchecker.Error } {
+    let .Some(id) = child(doc, s, key) else { return }
+    let .Some(v) = doc.as_i64(id) else { fail wrong(s, key, "a whole number") }
+    out = v
+}
+
+priv fn get_bool(doc: yaml.Doc, s: Section, key: str, mut out: bool) fails { urlchecker.Error } {
+    let .Some(id) = child(doc, s, key) else { return }
+    if doc.as_bool(id) is .Some(v) {
+        out = v
+        return
+    }
+    // YAML 1.1 spellings, which earlier versions accepted here.
+    if doc.scalar_style(id) is .Plain {
+        match std.text.lower(doc.as_str(id) ?? "") {
+            "yes" | "y" | "on" => { out = true; return },
+            "no" | "n" | "off" => { out = false; return },
+            _ => {},
+        }
+    }
+    fail wrong(s, key, "true or false")
+}
+
+priv fn get_list(doc: yaml.Doc, s: Section, key: str, mut out: Vec<str>) fails { urlchecker.Error } {
+    let .Some(id) = child(doc, s, key) else { return }
+    if !(doc.kind(id) is .Seq) { fail wrong(s, key, "a list") }
+    out = []
+    let cur = doc.first_child(id)
+    while cur is .Some(item) {
+        let v: Option<str> = if doc.resolve(item) is .Some(r) { doc.as_str(r) } else { .None }
+        let .Some(text) = v else { fail wrong(s, key, "a list of text") }
+        out.push(text)
+        cur = doc.next_child(id, item)
+    }
+}
+
+/// A `<<` merge would be ignored without a word, so refuse it.
+priv fn no_merge(doc: yaml.Doc, s: Section) fails { urlchecker.Error } {
+    if doc.get(s.id, "<<") is .Some(_) { fail urlchecker.Error { msg: "${s.at}<<: merge keys are not supported" } }
+}
+
+/// Parses and validates the text of a config file.
+pub fn parse(text: str) -> Config fails { urlchecker.Error } {
+    let c = Config {}
+    let doc = yaml.parse_with(text, yaml_options()) catch {
+        yaml.Error { line, msg, .. } => fail urlchecker.Error { msg: "line $line: $msg" },
+    }
+    let .Some(root) = doc.root_id() else { return c }
+    if doc.is_null(root) { return c }
+    if !(doc.kind(root) is .Map) { fail urlchecker.Error { msg: "want a mapping of settings at the top level" } }
+    let s = Section { id: root, at: "" }
+    no_merge(doc, s)?
+
+    get_list(doc, s, "urls", mut c.urls)?
+    get_str(doc, s, "file", mut c.file)?
+    get_str(doc, s, "port", mut c.port)?
+    get_str(doc, s, "protocol", mut c.protocol)?
+    get_str(doc, s, "timeout", mut c.timeout)?
+    get_bool(doc, s, "json_output", mut c.json_output)?
+    get_bool(doc, s, "metrics", mut c.metrics)?
+    get_int(doc, s, "metrics_port", mut c.metrics_port)?
+    get_bool(doc, s, "exporter", mut c.exporter)?
+    get_str(doc, s, "check_interval", mut c.check_interval)?
+    get_int(doc, s, "workers", mut c.workers)?
+    get_str(doc, s, "ping_interval", mut c.ping_interval)?
+    get_str(doc, s, "reload_interval", mut c.reload_interval)?
+    get_str(doc, s, "resolve_interval", mut c.resolve_interval)?
+    get_str(doc, s, "group_name", mut c.group_name)?
+    get_str(doc, s, "warning_threshold", mut c.warning_threshold)?
+    get_str(doc, s, "critical_threshold", mut c.critical_threshold)?
+    get_int(doc, s, "retry_count", mut c.retry_count)?
+    get_str(doc, s, "retry_delay", mut c.retry_delay)?
+    get_str(doc, s, "discover_nodes", mut c.discover_nodes)?
+    get_bool(doc, s, "discover_exclude_self", mut c.discover_exclude_self)?
+    get_str(doc, s, "discovery_interval", mut c.discovery_interval)?
+    get_str(doc, s, "log_level", mut c.log_level)?
+    get_str(doc, s, "log_format", mut c.log_format)?
+    get_int(doc, s, "circuit_breaker_threshold", mut c.circuit_breaker_threshold)?
+    get_str(doc, s, "circuit_breaker_timeout", mut c.circuit_breaker_timeout)?
+
+    if child(doc, s, "groups") is .Some(groups) {
+        if !(doc.kind(groups) is .Map) { fail wrong(s, "groups", "a mapping of group names") }
+        no_merge(doc, Section { id: groups, at: "groups." })?
+        let key = doc.first_child(groups)
+        while key is .Some(k) {
+            let .Some(name) = doc.as_str(k) else { fail wrong(s, "groups", "a mapping of group names") }
+            let .Some(raw) = doc.next_child(groups, k) else { break }
+            c.groups.push(parse_group(doc, name, raw)?)
+            key = doc.next_child(groups, raw)
+        }
+        c.groups.sort_by({ a, b => std.text.cmp(a.name, b.name) })
+    }
+    validate(c)?
+    c
+}
+
+priv fn parse_group(doc: yaml.Doc, name: str, raw: yaml.NodeId) -> Group fails { urlchecker.Error } {
+    let g = Group { name: name.clone() }
+    let .Some(id) = doc.resolve(raw) else { return g }
+    if doc.is_null(id) { return g }
+    let s = Section { id: id, at: "groups.$name." }
+    if !(doc.kind(id) is .Map) { fail urlchecker.Error { msg: "groups.$name: want a mapping with urls" } }
+    no_merge(doc, s)?
+    get_list(doc, s, "urls", mut g.urls)?
+    for key in ["warning_threshold", "critical_threshold", "retry_count", "retry_delay", "circuit_breaker_threshold", "circuit_breaker_timeout"] {
+        if child(doc, s, key) is .Some(v) {
+            let text = doc.as_str(v) ?? ""
+            if !text.is_empty() && text != "0" { g.has_overrides = true }
+        }
+    }
+    g
+}
+
+/// Checks the values a typo would break.
+pub fn validate(c: Config) fails { urlchecker.Error } {
+    let durations = [
+        ("timeout", c.timeout.clone()), ("warning_threshold", c.warning_threshold.clone()),
+        ("critical_threshold", c.critical_threshold.clone()), ("retry_delay", c.retry_delay.clone()),
+        ("check_interval", c.check_interval.clone()), ("ping_interval", c.ping_interval.clone()),
+        ("reload_interval", c.reload_interval.clone()), ("resolve_interval", c.resolve_interval.clone()),
+        ("discovery_interval", c.discovery_interval.clone()),
+    ]
+    for d in durations {
+        if (urlchecker.duration.parse(d.1) ?? -1) < 0 {
+            fail urlchecker.Error { msg: "invalid ${d.0} \"${d.1}\" (use a duration like 500ms, 5s or 1m)" }
+        }
+    }
+    if c.metrics_port < 1 || c.metrics_port > 65_535 {
+        fail urlchecker.Error { msg: "invalid metrics_port ${c.metrics_port} (must be between 1 and 65535)" }
+    }
+    if c.workers < 1 || c.workers > 100 {
+        fail urlchecker.Error { msg: "invalid workers ${c.workers} (must be between 1 and 100)" }
+    }
+    if c.retry_count < 0 || c.retry_count > 10 {
+        fail urlchecker.Error { msg: "invalid retry_count ${c.retry_count} (must be between 0 and 10)" }
+    }
+    match c.log_level {
+        "" | "debug" | "info" | "warn" | "error" => {},
+        _ => fail urlchecker.Error { msg: "invalid log_level \"${c.log_level}\" (want debug, info, warn or error)" },
+    }
+    match c.log_format {
+        "" | "text" | "json" => {},
+        _ => fail urlchecker.Error { msg: "invalid log_format \"${c.log_format}\" (want text or json)" },
+    }
+}
+
+pub fn load(path: str) -> Config needs { std.sys.Fs } fails { urlchecker.Error } {
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { kind, .. } => fail urlchecker.Error { msg: "failed to read configuration file $path: $kind" },
+        std.Malformed { .. } => fail urlchecker.Error { msg: "failed to read configuration file $path: not UTF-8 text" },
+    }
+    parse(text) catch { urlchecker.Error { msg } => fail urlchecker.Error { msg: "configuration file $path: $msg" } }
+}

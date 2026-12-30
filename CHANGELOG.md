@@ -5,6 +5,33 @@ All notable changes to urlchecker. The format follows
 [semantic versioning](https://semver.org/). The Helm chart has its own version;
 its changes are in `charts/urlchecker/Chart.yaml` (`artifacthub.io/changes`).
 
+## [Unreleased]
+
+Rewritten from Go to [Blood](https://github.com/anomalyco/blood). Flags, config
+keys, target syntax, exit codes and the `urlchecker_*` metrics stay the same.
+Blood is pre-alpha; read "Blood, and what it means for production" in the README
+before you upgrade.
+
+### Changed
+
+- **Breaking:** `urlchecker_build_info` has the label `bloodversion` instead of
+  `goversion`.
+- **Breaking:** binaries need glibc 2.34 or later on Linux, so they no longer run
+  on Alpine. The image is built on `distroless/base-debian13:nonroot`.
+- On Linux, names are resolved from `/etc/hosts` and `/etc/resolv.conf` directly,
+  so a silent name server can't hold a check past its timeout. NSS modules such as
+  mDNS are not consulted.
+- An HTTP target with a port above 65535 is refused at startup.
+- Log timestamps are in UTC.
+- `--workers` is capped at 1000.
+- Error messages are worded differently.
+
+### Removed
+
+- **Breaking:** builds for Windows, Intel Macs and 32-bit ARM. Blood or the pinned
+  AWS-LC archives don't cover them.
+- **Breaking:** the `go_*` and `process_*` metrics.
+
 ## [0.3.0] - 2026-11-24
 
 ### Added
