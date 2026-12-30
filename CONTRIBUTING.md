@@ -56,7 +56,8 @@ Ready to contribute? Here's how to set up `urlchecker` for local development.
 ```bash
     $ git checkout -b name-of-your-bugfix-or-feature
 ```
-   Now you can make your changes locally.
+   Now you can make your changes locally. [docs/architecture.md](docs/architecture.md)
+   explains how the program works and what each source file does.
 
 4. When you're done making changes, check that your changes pass the tests::
 ```bash
@@ -80,9 +81,10 @@ Pull Request Guidelines
 Before you submit a pull request, check that it meets these guidelines:
 
 1. The pull request should include tests.
-2. If the pull request adds functionality, the docs should be updated. Put
-   your new functionality into a function with a docstring, and add the
-   feature to the list in README.md.
+2. If the pull request changes what users see, update README.md: flags, options,
+   metrics and how-to guides. Add new config keys to example-config.yaml.
+3. If it changes how the program works inside, update docs/architecture.md and
+   its diagrams.
 
 Releasing
 ---------
