@@ -1,0 +1,92 @@
+/// Serves /metrics and the health endpoints.
+namespace urlchecker.web
+
+priv const INDEX: str = """
+<!doctype html>
+<html><head><title>urlchecker</title></head><body>
+<h1>urlchecker</h1>
+<ul>
+<li><a href="metrics">metrics</a></li>
+<li><a href="healthz">healthz</a> (process alive)</li>
+<li><a href="readyz">readyz</a> (targets loaded, checks running)</li>
+</ul>
+<p><a href="https://github.com/extimsu/urlchecker">github.com/extimsu/urlchecker</a></p>
+</body></html>
+"""
+
+priv const TEXT: str = "text/plain; version=0.0.4; charset=utf-8; escaping=underscores"
+priv const OPEN_METRICS: str = "application/openmetrics-text; version=1.0.0; charset=utf-8; escaping=underscores"
+
+/// Whether a scraper's Accept header asks for OpenMetrics 1.0.0.
+priv fn wants_open_metrics(accept: str) -> bool {
+    for part in accept.split(",") {
+        let p = std.text.lower(part.replace(" ", ""))
+        if p.starts_with("application/openmetrics-text") && !p.ends_with(";q=0") {
+            if !p.contains("version=") || p.contains("version=1.0.0") { return true }
+        }
+    }
+    false
+}
+
+priv fn accepts_gzip(accept: str) -> bool {
+    for part in accept.split(",") {
+        let p = std.text.lower(part.replace(" ", ""))
+        if p == "gzip" || p.starts_with("gzip;") && !(p.ends_with(";q=0") || p.ends_with(";q=0.0")) { return true }
+    }
+    false
+}
+
+pub layer Site(state: std.sync.Shared<std.sync.Mutex<urlchecker.exporter.State>>): http.App {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/", 0)?
+        b.add(.Get, "/metrics", 1)?
+        b.add(.Get, "/healthz", 2)?
+        b.add(.Get, "/readyz", 3)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(r) { return r }
+        match req.route_id() {
+            0 => http.Response.ok(INDEX.clone()).with_content_type("text/html; charset=utf-8"),
+            1 => {
+                let om = wants_open_metrics(req.header("Accept") ?? "")
+                let text = std.sync.Shared.with_mutex(state, { mut s => s.store.render(om) })
+                let kind = if om { OPEN_METRICS } else { TEXT }
+                if accepts_gzip(req.header("Accept-Encoding") ?? "") {
+                    http.Response.bytes(200, std.compress.gzip.compress(std.bytes.of_str(text))).with_content_type(kind).with_header("Content-Encoding", "gzip")
+                } else {
+                    http.Response.ok(text).with_content_type(kind)
+                }
+            },
+            2 => http.Response.ok("ok\n"),
+            3 => if std.sync.Shared.with_mutex(state, { mut s => s.ready }) { http.Response.ok("ok\n") } else { http.Response.text(503, "not ready\n") },
+            _ => http.Response.text(404, "404 page not found\n"),
+        }
+    }
+}
+
+/// Listens on every address, IPv6 included where the host has it.
+pub fn listen(port: i64) -> std.os.Fd needs { std.sys.Net } fails { urlchecker.Error } {
+    if port < 0 || port > 65_535 { fail urlchecker.Error { msg: "listen on port $port: invalid port" } }
+    let p = port.to_u16()
+    let options = std.sys.ListenOptions { v6_only: .Some(false) }
+    match move (try std.sys.Net.listen(std.sys.SocketAddr.unspecified_v6(p), options)) {
+        .Ok(fd) => fd,
+        .Err(_) => std.sys.Net.listen(std.sys.SocketAddr.unspecified(p), std.sys.ListenOptions {}) catch {
+            e => fail urlchecker.net.failed("listen on :$port", e),
+        },
+    }
+}
+
+/// Serves until `stop` is set, then finishes the open requests for up to 5 seconds.
+pub fn serve(listener: std.os.Fd, state: std.sync.Shared<std.sync.Mutex<urlchecker.exporter.State>>, stop: std.sync.Atomic<bool>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { urlchecker.Error } {
+    provide { Site(state) } {
+        http.serve_on(listener, http.ServeOptions { config: http.Config { read_progress_ms: 10_000 }, tick_ms: .Some(100), drain_ms: 5000 }, { _ms =>
+            if stop.load(.Acquire) { http.TickAction.Stop } else { http.TickAction.Continue }
+        }) catch {
+            std.sys.IoError { kind, path } => fail urlchecker.net.failed("serve", std.sys.IoError { kind, path }),
+            _ => fail urlchecker.Error { msg: "serve: conflicting routes" },
+        }
+    }
+}

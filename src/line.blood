@@ -1,0 +1,120 @@
+namespace urlchecker.target
+
+/// A target line in pieces.
+pub struct Line {
+    pub target: str
+    pub options: Vec<Label>
+    pub labels: Vec<Label>
+}
+
+/// Splits a target line into the target, its `key=value` options and its trailing
+/// `{label="value", ...}` block.
+pub fn split_line(raw: str) -> Line fails { urlchecker.Error } {
+    let line = raw.trim()
+    let labels: Vec<Label> = []
+    if line.ends_with("}") {
+        let open = line.rfind("{") catch { std.NotFound {} => fail urlchecker.Error { msg: "unbalanced } in \"$line\"" } }
+        labels = parse_labels(line[open + 1..line.len() - 1].clone())?
+        line = line[0..open].trim()
+    }
+    let fields = split_fields(line)?
+    if fields.is_empty() { fail urlchecker.Error { msg: "empty target" } }
+    let options: Vec<Label> = []
+    for i in 1..fields.len() {
+        let f = fields[i].clone()
+        let eq = f.find("=") ?? 0
+        if eq == 0 { fail urlchecker.Error { msg: "option \"$f\": want key=value" } }
+        options.push(Label { name: std.text.lower(f[0..eq].clone()), value: f[eq + 1..f.len()].clone() })
+    }
+    Line { target: fields[0].clone(), options, labels }
+}
+
+/// Splits on spaces. A double-quoted value may contain spaces and the escapes `\"` and `\\`. Any
+/// other backslash is kept, so regular expressions work as written: `body="\"ok\":\s*true"`.
+pub fn split_fields(s: str) -> Vec<str> fails { urlchecker.Error } {
+    let fields: Vec<str> = []
+    let cur = std.bytes.Bytes.new()
+    let in_quote = false
+    let escaped = false
+    let have = false
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if escaped {
+            if c != '"' && c != '\\' { cur.push_byte('\\') }
+            cur.push_byte(c)
+            escaped = false
+        } else if in_quote && c == '\\' {
+            escaped = true
+        } else if c == '"' {
+            in_quote = !in_quote
+            have = true
+        } else if !in_quote && std.text.is_ascii_space(c) {
+            if have {
+                fields.push(text_of(cur))
+                cur.clear()
+                have = false
+            }
+        } else {
+            cur.push_byte(c)
+            have = true
+        }
+    }
+    if in_quote { fail urlchecker.Error { msg: "unterminated quote in \"$s\"" } }
+    if have { fields.push(text_of(cur)) }
+    fields
+}
+
+/// Splitting happens at ASCII bytes only, so the pieces of valid UTF-8 stay valid.
+priv fn text_of(b: std.bytes.Bytes) -> str { std.text.from_utf8_lossy(b.view_of()) }
+
+priv fn valid_label_name(n: str) -> bool {
+    if n.is_empty() || n.starts_with("__") { return false }
+    for i in 0..n.len() {
+        let c = n.byte(i)
+        let letter = std.text.is_ascii_alpha(c) || c == '_'
+        if !letter && (i == 0 || !std.text.is_ascii_digit(c)) { return false }
+    }
+    true
+}
+
+/// Reads `name="value", other="value"` (Prometheus style), sorted by name.
+pub fn parse_labels(raw: str) -> Vec<Label> fails { urlchecker.Error } {
+    let labels: Vec<Label> = []
+    let s = raw.trim()
+    while !s.is_empty() {
+        let eq = s.find("=") ?? s.len()
+        let name = s[0..eq].trim()
+        if eq == s.len() || !valid_label_name(name) { fail urlchecker.Error { msg: "invalid label name \"$name\"" } }
+        // urlchecker sets these two on urlchecker_target_info itself.
+        if name == "protocol" || name == "target" { fail urlchecker.Error { msg: "label \"$name\" is reserved" } }
+        for l in labels { if l.name == name { fail urlchecker.Error { msg: "label \"$name\" set twice" } } }
+        let rest = s[eq + 1..s.len()].trim()
+        if !rest.starts_with("\"") { fail urlchecker.Error { msg: "label $name: value must be double-quoted" } }
+
+        let val = std.bytes.Bytes.new()
+        let i: u64 = 1
+        let closed = false
+        while i < rest.len() {
+            let c = rest.byte(i)
+            if c == '\\' && i + 1 < rest.len() {
+                i += 1
+                val.push_byte(rest.byte(i))
+            } else if c == '"' {
+                closed = true
+                break
+            } else {
+                val.push_byte(c)
+            }
+            i += 1
+        }
+        if !closed { fail urlchecker.Error { msg: "label $name: unterminated value" } }
+        s = rest[i + 1..rest.len()].trim()
+        if !s.is_empty() {
+            if !s.starts_with(",") { fail urlchecker.Error { msg: "labels: want a comma after $name" } }
+            s = s[1..s.len()].trim()
+        }
+        labels.push(Label { name: name.clone(), value: text_of(val) })
+    }
+    labels.sort_by({ a, b => std.text.cmp(a.name, b.name) })
+    labels
+}

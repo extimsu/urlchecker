@@ -1,0 +1,415 @@
+/// A DNS client for the record types the system resolver does not offer, and for asking one given
+/// server. The wire format is parsed with every offset checked, since the bytes come from anyone.
+namespace urlchecker.dns
+
+pub struct Record {
+    pub rtype: u16
+    /// A, AAAA: the address. Others: the text form the check matches and prints.
+    pub text: str
+    /// MX preference or SRV priority, to sort by.
+    pub rank: u16 = 0
+}
+
+/// The parts of resolv.conf that apply.
+pub struct Conf {
+    pub servers: Vec<str> = []
+    pub search: Vec<str> = []
+    pub ndots: u64 = 1
+    /// Seconds to wait for a server before asking the next one.
+    pub timeout: u64 = 5
+    /// Rounds over all servers.
+    pub attempts: u64 = 2
+}
+
+priv const CNAME: u16 = 5
+
+priv fn type_code(name: str) -> u16 {
+    match name { "NS" => 2, "CNAME" => 5, "PTR" => 12, "MX" => 15, "TXT" => 16, "AAAA" => 28, "SRV" => 33, _ => 1 }
+}
+
+priv fn parse_conf(text: str) -> Conf {
+    let c = Conf {}
+    for raw in text.lines() {
+        let line = raw.trim()
+        if line.is_empty() || line.starts_with("#") || line.starts_with(";") { continue }
+        let words: Vec<str> = []
+        for w in line.replace("\t", " ").split(" ") { if !w.is_empty() { words.push(w.clone()) } }
+        if words.len() < 2 { continue }
+        match words[0] {
+            "nameserver" => if c.servers.len() < 3 { c.servers.push(words[1].clone()) },
+            "domain" => c.search = [words[1].clone()],
+            "search" => {
+                c.search = []
+                for i in 1..words.len() { if words[i] != "." { c.search.push(words[i].clone()) } }
+            },
+            "options" => for i in 1..words.len() {
+                let word = words[i].clone()
+                let at = word.find(":") ?? continue
+                let n = std.num.parse_u64(word[at + 1..word.len()].clone()) ?? continue
+                match word[0..at] {
+                    "ndots" => c.ndots = std.num.min(n, 15),
+                    "timeout" => c.timeout = std.num.clamp(n, 1, 30),
+                    "attempts" => c.attempts = std.num.clamp(n, 1, 5),
+                    _ => {},
+                }
+            },
+            _ => {},
+        }
+    }
+    c
+}
+
+/// The names to ask for, in order: with few dots, the search domains come first.
+priv fn candidates(name: str, conf: Conf) -> Vec<str> {
+    let dots: u64 = 0
+    for i in 0..name.len() { if name.byte(i) == '.' { dots += 1 } }
+    let out: Vec<str> = []
+    if dots >= conf.ndots { out.push(name.clone()) }
+    for s in conf.search { out.push("$name.${s.trim_matches(".")}") }
+    if dots < conf.ndots { out.push(name.clone()) }
+    out
+}
+
+/// The reverse-lookup name of an IP address.
+priv fn arpa(ip: std.sys.IpAddr) -> str {
+    let out = ""
+    match ip {
+        .V4(a) => {
+            let o = a.octets()
+            "${o[3]}.${o[2]}.${o[1]}.${o[0]}.in-addr.arpa"
+        },
+        .V6(a) => {
+            let o = a.octets()
+            let hex = "0123456789abcdef"
+            for i in 0..16 {
+                let b = o[15 - i].to_u64()
+                out.push(hex[b % 16..b % 16 + 1])
+                out.push(".")
+                out.push(hex[b / 16..b / 16 + 1])
+                out.push(".")
+            }
+            out.push("ip6.arpa")
+            out
+        },
+    }
+}
+
+/// The largest UDP reply asked for: it fits any path without fragments, so most answers need no TCP.
+priv const MAX_UDP: u16 = 1232
+
+/// One question, recursion desired, with an EDNS0 record that allows replies over 512 bytes.
+pub fn query(id: u16, name: str, rtype: u16) -> std.bytes.Bytes fails { urlchecker.Error } {
+    let b = std.bytes.Bytes.new()
+    b.push_u16_be(id)
+    b.push_u16_be(0x0100)
+    b.push_u16_be(1)
+    b.push_u16_be(0)
+    b.push_u16_be(0)
+    b.push_u16_be(1)
+    if name.len() > 253 { fail urlchecker.Error { msg: "lookup $name: name too long" } }
+    for l in name.split(".") {
+        if l.is_empty() || l.len() > 63 { fail urlchecker.Error { msg: "lookup $name: invalid name" } }
+        b.push_byte(l.len().to_u8())
+        b.push_str(l)
+    }
+    b.push_byte(0)
+    b.push_u16_be(rtype)
+    b.push_u16_be(1)
+    // OPT: the root name, type 41, the size as the class, no flags and no data.
+    b.push_byte(0)
+    b.push_u16_be(41)
+    b.push_u16_be(MAX_UDP)
+    b.push_u32_be(0)
+    b.push_u16_be(0)
+    b
+}
+
+pub enum Reply {
+    /// Not an answer to this question: keep waiting.
+    Other
+    /// Ask again over TCP.
+    Truncated
+    NoSuchHost
+    ServerFailed
+    Records { records: Vec<Record>, canonical: str }
+}
+
+priv struct Malformed {}
+
+priv fn u16_at(m: [u8], at: u64) -> u16 fails { Malformed } {
+    if at + 2 > m.len { fail Malformed {} }
+    std.bytes.load_u16_be(m, at)
+}
+
+/// Reads a possibly compressed name at `at` and moves `at` past it. The result ends in a dot.
+priv fn name_at(m: [u8], mut at: u64) -> str fails { Malformed } {
+    let out = std.bytes.Bytes.new()
+    let p = at
+    let jumped = false
+    // Every label costs a step, so a pointer loop ends here.
+    for _ in 0..128 {
+        if p >= m.len { fail Malformed {} }
+        let n = m[p].to_u64()
+        if n >= 192 {
+            let to = (u16_at(m, p)? % 16_384).to_u64()
+            if !jumped { at = p + 2 }
+            jumped = true
+            p = to
+            continue
+        }
+        if n > 63 { fail Malformed {} }
+        if n == 0 {
+            if !jumped { at = p + 1 }
+            return if out.len() == 0 { "." } else { std.text.from_utf8_lossy(out.view_of()) }
+        }
+        if p + 1 + n > m.len || out.len() + n + 1 > 255 { fail Malformed {} }
+        for i in 0..n { push_safe(mut out, m[p + 1 + i]) }
+        out.push_byte('.')
+        p += 1 + n
+    }
+    fail Malformed {}
+}
+
+/// Answers are printed on terminals and matched as text: escape what is not printable.
+priv fn push_safe(mut out: std.bytes.Bytes, c: u8) {
+    if c >= ' ' && c < 127 {
+        out.push_byte(c)
+        return
+    }
+    out.push_byte('\\')
+    out.push_byte('0' + c / 100)
+    out.push_byte('0' + c / 10 % 10)
+    out.push_byte('0' + c % 10)
+}
+
+priv fn rdata(m: [u8], rtype: u16, at: u64, len: u64) -> Record fails { Malformed } {
+    let p = at
+    match rtype {
+        1 => {
+            if len != 4 { fail Malformed {} }
+            Record { rtype, text: "${m[at]}.${m[at + 1]}.${m[at + 2]}.${m[at + 3]}" }
+        },
+        28 => {
+            if len != 16 { fail Malformed {} }
+            let o: [u8; 16] = [0; 16]
+            for i in 0..16 { o[i] = m[at + i] }
+            Record { rtype, text: std.sys.IpAddr.V6(std.sys.Ipv6Addr.from_octets(o)).text() }
+        },
+        2 | 5 | 12 => Record { rtype, text: name_at(m, mut p)? },
+        15 => {
+            let pref = u16_at(m, p)?
+            p += 2
+            Record { rtype, text: "$pref ${name_at(m, mut p)?}", rank: pref }
+        },
+        33 => {
+            let priority = u16_at(m, p)?
+            let weight = u16_at(m, p + 2)?
+            let port = u16_at(m, p + 4)?
+            p += 6
+            Record { rtype, text: "$priority $weight $port ${name_at(m, mut p)?}", rank: priority }
+        },
+        16 => {
+            let out = std.bytes.Bytes.new()
+            while p < at + len {
+                let n = m[p].to_u64()
+                if p + 1 + n > at + len { fail Malformed {} }
+                out.push_bytes(m[p + 1..p + 1 + n])
+                p += 1 + n
+            }
+            Record { rtype, text: std.text.from_utf8_lossy(out.view_of()) }
+        },
+        _ => Record { rtype, text: "" },
+    }
+}
+
+/// Reads a reply to the question (`id`, `name`, `rtype`).
+priv fn parse_reply(m: [u8], id: u16, name: str, rtype: u16) -> Reply {
+    parse(m, id, name, rtype) catch { Malformed {} => .Other }
+}
+
+priv fn parse(m: [u8], id: u16, name: str, rtype: u16) -> Reply fails { Malformed } {
+    if m.len < 12 || u16_at(m, 0)? != id { return .Other }
+    let flags = u16_at(m, 2)?
+    if flags < 0x8000 || u16_at(m, 4)? != 1 { return .Other }
+    let at: u64 = 12
+    let asked = name_at(m, mut at)?
+    if !asked.eq_ignore_ascii_case("$name.") || u16_at(m, at)? != rtype || u16_at(m, at + 2)? != 1 { return .Other }
+    at += 4
+    if flags / 512 % 2 == 1 { return .Truncated }
+    match flags % 16 { 0 => {}, 3 => return .NoSuchHost, _ => return .ServerFailed }
+
+    let records: Vec<Record> = []
+    let canonical = asked.clone()
+    for _ in 0..u16_at(m, 6)?.to_u64() {
+        let owner = name_at(m, mut at)?
+        let ty = u16_at(m, at)?
+        let class = u16_at(m, at + 2)?
+        let len = u16_at(m, at + 8)?.to_u64()
+        at += 10
+        if at + len > m.len { fail Malformed {} }
+        // Follow the CNAME chain; ignore records that belong to other names.
+        if class == 1 && owner.eq_ignore_ascii_case(canonical) {
+            if ty == rtype {
+                records.push(rdata(m, ty, at, len)?)
+            } else if ty == CNAME {
+                canonical = rdata(m, ty, at, len)?.text
+            }
+        }
+        at += len
+    }
+    .Records { records: move records, canonical: move canonical }
+}
+
+/// Asks one server one question: UDP, then TCP when the answer does not fit.
+priv fn ask(server: std.sys.SocketAddr, name: str, rtype: u16, deadline: u64) -> Reply
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { urlchecker.Error } {
+    let r = std.sys.Random.bytes(2) catch { _ => fail urlchecker.Error { msg: "no random bytes" } }
+    let id = std.bytes.load_u16_be(r, 0)
+    let q = query(id, name, rtype)?
+    let buf = std.bytes.Bytes.new()
+    {
+        // The socket is connected, so the kernel drops replies from any other address.
+        let fd = urlchecker.net.connect_udp([server])?
+        defer std.sys.Net.close_quiet(move fd)
+        urlchecker.net.send_all(fd, q, deadline)?
+        loop {
+            buf.clear()
+            let _ = urlchecker.net.recv(fd, mut buf, 65_535, deadline)?
+            match move parse_reply(buf.view_of(), id, name, rtype) {
+                .Other => {},
+                .Truncated => break,
+                reply => return reply,
+            }
+        }
+    }
+    let fd = urlchecker.net.connect([server], deadline)?
+    defer std.sys.Net.close_quiet(move fd)
+    let framed = std.bytes.Bytes.new()
+    framed.push_u16_be(q.len().to_u16())
+    framed.push_bytes(q.view_of())
+    urlchecker.net.send_all(fd, framed, deadline)?
+    buf.clear()
+    let want: u64 = 2
+    while buf.len() < want {
+        if urlchecker.net.recv(fd, mut buf, 65_537 - buf.len(), deadline)? == 0 {
+            fail urlchecker.Error { msg: "connection closed" }
+        }
+        if buf.len() >= 2 { want = 2 + std.bytes.load_u16_be(buf.view_of(), 0).to_u64() }
+    }
+    match move parse_reply(buf.view_range(2, want), id, name, rtype) {
+        .Other | .Truncated => fail urlchecker.Error { msg: "malformed reply" },
+        reply => reply,
+    }
+}
+
+/// `canonical` is where the CNAME chain ended, or "" when nothing was found.
+pub struct Answers { pub records: Vec<Record> = [], pub canonical: str = "" }
+
+/// Looks up `name` on `servers` in turn, trying the search domains.
+pub fn lookup(servers: Vec<std.sys.SocketAddr>, conf: Conf, name: str, rtype: u16, deadline: u64) -> Answers
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { urlchecker.Error } {
+    let err: Option<urlchecker.Error> = .None
+    let empty = Answers {}
+    let exists = false
+    for full in candidates(name, conf) {
+        let settled = false
+        // UDP loses packets: a server that did not answer is asked again in the next round.
+        for i in 0..servers.len() * conf.attempts {
+            if settled { break }
+            let server = servers[i % servers.len()]
+            let now = std.sys.Clock.now()
+            if now >= deadline {
+                if err is .Some(e) { fail e.clone() }
+                fail urlchecker.net.timed_out("lookup $name on $server")
+            }
+            // Leave time for the servers after this one.
+            let share = (deadline - now) / (servers.len() - i % servers.len())
+            match move (try ask(server, full, rtype, now + std.num.min(share, conf.timeout * 1_000_000_000))) {
+                .Ok(.Records { records, canonical }) => {
+                    if !records.is_empty() { return Answers { records: move records, canonical: move canonical } }
+                    exists = true
+                    if empty.canonical.is_empty() && !canonical.eq_ignore_ascii_case("$full.") { empty.canonical = canonical }
+                    settled = true
+                },
+                .Ok(.NoSuchHost) => {
+                    if err is .None { err = .Some(urlchecker.Error { msg: "lookup $name on $server: no such host" }) }
+                    settled = true
+                },
+                .Ok(_) => err = .Some(urlchecker.Error { msg: "lookup $name on $server: server misbehaving" }),
+                .Err(e) => err = .Some(urlchecker.Error { msg: "lookup $name on $server: ${e.msg}" }),
+            }
+        }
+    }
+    if !exists { if err is .Some(e) { fail e.clone() } }
+    empty
+}
+
+priv fn system_conf() -> Conf needs { std.sys.Fs } { parse_conf(std.sys.Fs.read_text("/etc/resolv.conf") ?? "") }
+
+priv fn system_servers(conf: Conf) -> Vec<std.sys.SocketAddr> {
+    let out: Vec<std.sys.SocketAddr> = []
+    for s in conf.servers { if (try std.sys.SocketAddr.parse_ip(s, 53)) is .Ok(a) { out.push(a) } }
+    if out.is_empty() { out.push(std.sys.SocketAddr.localhost(53)) }
+    out
+}
+
+/// The IPv6 and IPv4 addresses of `host`, asked for together. One family failing is fine when the
+/// other one answers.
+pub fn addresses(host: str, version: str, deadline: u64) -> Vec<str>
+    needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs } fails { urlchecker.Error } {
+    let conf = system_conf()
+    let servers = system_servers(conf)
+    let name = host.trim_matches(".").clone()
+    let (six, four) = all {
+        { if version == "4" { Result<Answers, urlchecker.Error>.Ok(Answers {}) } else { try lookup(servers, conf, name, 28, deadline) } },
+        { if version == "6" { Result<Answers, urlchecker.Error>.Ok(Answers {}) } else { try lookup(servers, conf, name, 1, deadline) } },
+    }
+    let out: Vec<str> = []
+    let err: Option<urlchecker.Error> = .None
+    for r in [six, four] {
+        match r {
+            .Ok(a) => for rec in a.records { out.push(rec.text.clone()) },
+            .Err(e) => err = .Some(e.clone()),
+        }
+    }
+    if out.is_empty() { if err is .Some(e) { fail e.clone() } }
+    out
+}
+
+/// The answers for `name`, as the check prints and matches them. `server` is "" for the system
+/// resolver, which also knows /etc/hosts.
+pub fn answers(name: str, record_type: str, server: str, version: str, deadline: u64) -> Vec<str>
+    needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.Fs } fails { urlchecker.Error } {
+    if server.is_empty() && (record_type == "A" || record_type == "AAAA") {
+        let out: Vec<str> = []
+        for a in urlchecker.net.resolve(name, 0, if record_type == "A" { "4" } else { "6" }, deadline)? { out.push(a.ip().text()) }
+        return out
+    }
+    let conf = system_conf()
+    let servers = system_servers(conf)
+    if !server.is_empty() {
+        let hp = urlchecker.target.split_host_port(server) ?? (server.clone(), "53")
+        servers = urlchecker.net.resolve(hp.0, urlchecker.net.port_of(hp.1)?, version, deadline)?
+    }
+    let rtype = type_code(record_type)
+    let full = name.clone()
+    if record_type == "PTR" {
+        if (try std.sys.IpAddr.parse(name)) is .Ok(ip) {
+            full = arpa(ip)
+            conf = Conf {}
+        }
+    }
+    if record_type == "CNAME" {
+        // The canonical name is where the address records are.
+        for t in [1u16, 28u16] {
+            let a = lookup(servers, conf, full, t, deadline)?
+            if !a.canonical.is_empty() { return [a.canonical.clone()] }
+        }
+        return []
+    }
+    let found = lookup(servers, conf, full, rtype, deadline)?
+    found.records.sort_by({ a, b => a.rank.cmp(b.rank) })
+    let out: Vec<str> = []
+    for r in found.records { out.push(r.text.clone()) }
+    out
+}

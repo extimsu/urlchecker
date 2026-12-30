@@ -1,5 +1,5 @@
-# Release image: GoReleaser passes the prebuilt binary for each platform.
-FROM gcr.io/distroless/static-debian12:nonroot@sha256:afa5c872c891853ca7fcf1f12c3edb23f7eeef36189728842dd51042ff57f7ab
+# Release image: the workflow passes the prebuilt binary for each platform.
+FROM gcr.io/distroless/base-debian13:nonroot@sha256:90ec1ffea069bc956aefca8e868eaf22db7126950e25fc63913c07a5c518ec75
 ARG TARGETPLATFORM
 COPY $TARGETPLATFORM/urlchecker /usr/local/bin/urlchecker
 USER 65532:65532

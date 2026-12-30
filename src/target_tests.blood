@@ -1,0 +1,160 @@
+namespace urlchecker.target
+
+priv fn p(line: str) -> Target fails { urlchecker.Error } { parse(line, "tcp", "80")? }
+
+test "plain targets" {
+    let cases = [
+        ("example.com", "tcp", "example.com", "80", "example.com:80"),
+        ("example.com:443", "tcp", "example.com", "443", "example.com:443"),
+        ("TCP://example.com:443", "tcp", "example.com", "443", "example.com:443"),
+        ("udp://10.0.0.53:53", "udp", "10.0.0.53", "53", "10.0.0.53:53"),
+        ("icmp://10.0.0.1", "icmp", "10.0.0.1", "", "10.0.0.1"),
+        ("icmp://10.0.0.1:80", "icmp", "10.0.0.1", "", "10.0.0.1"),
+        ("[2001:db8::1]:443", "tcp", "2001:db8::1", "443", "[2001:db8::1]:443"),
+        ("[2001:db8::1]", "tcp", "2001:db8::1", "80", "[2001:db8::1]:80"),
+        ("icmp://2001:db8::1", "icmp", "2001:db8::1", "", "2001:db8::1"),
+        ("  host:22  ", "tcp", "host", "22", "host:22"),
+    ]
+    for c in cases {
+        let t = p(c.0)?
+        assert t == Target { protocol: c.1.clone(), host: c.2.clone(), port: c.3.clone() }
+        assert t.addr() == c.4
+    }
+}
+
+test "bad targets are refused" {
+    for s in ["", "ftp://example.com", "tcp://", "a b:80", "http:///path", "https://u:p@h/", "dns://", "dns://10.0.0.53", "dns:///",
+        "http://h:99999/", "http://h:0/", "http://h:x/", "http://h/#frag", "http://h/%zz", "http://a:b:c/"] {
+        assert (try p(s)).is_err()
+    }
+    assert (try parse("example.com", "tcp", "")).is_err()
+}
+
+test "options and labels" {
+    let t = p(r#"icmp://10.0.0.1  size=1472 df=true ip=4 timeout=2s {node="worker-1", zone = "fsn1-dc14", note="a \"b\""}"#)?
+    assert t.size == 1472 && t.df && t.ip_version == "4"
+    assert t.timeout == 2 * urlchecker.duration.SEC
+    let labels = [("node", "worker-1"), ("note", "a \"b\""), ("zone", "fsn1-dc14")]
+    assert t.labels.len() == labels.len()
+    for want in labels {
+        let found = false
+        for l in t.labels { if l.name == want.0 && l.value == want.1 { found = true } }
+        assert found
+    }
+    assert t.metric_name() == "10.0.0.1"
+    assert p("example.com:443 ip=6")?.metric_name() == "example.com:443"
+}
+
+test "bad options and labels are refused" {
+    for s in [
+        "example.com:443 size=100",
+        "icmp://h size=big",
+        "icmp://h size=70000",
+        "icmp://h size=-1",
+        "icmp://h df=maybe",
+        "icmp://h ip=5",
+        "icmp://h timeout=-1s",
+        "icmp://h nope=1",
+        "icmp://h size=1 size=2",
+        "icmp://h size",
+        r#"icmp://h {node=worker}"#,
+        r#"icmp://h {target="x"}"#,
+        r#"icmp://h {__name__="x"}"#,
+        r#"icmp://h {a="1" b="2"}"#,
+        r#"icmp://h {a="1", a="2"}"#,
+        r#"icmp://h {a="1"#,
+        r#"icmp://h }"#,
+        r#"icmp://h body="unterminated"#,
+        "https://h status=600",
+        "https://h status=abc",
+        "https://h status=200-2xx",
+        "https://h body=(",
+        "https://h method=g-t",
+        "https://h follow=maybe",
+        "https://h host=\"a\tb\"",
+        "dns:///h type=SOA",
+        "dns:///h expect=(",
+        "dns:///h size=1",
+        "icmp://h status=200",
+    ] {
+        assert (try p(s)).is_err()
+    }
+}
+
+test "http and dns targets" {
+    let a = p("https://example.com")?
+    assert a == Target { protocol: "https", host: "example.com", port: "443", url: "https://example.com/", method: "GET", status: "200-399" }
+    assert a.key() == "https://example.com/" && a.metric_name() == a.key()
+
+    let b = p("http://[2001:db8::1]:8080/health?x=1 method=head status=2xx,301 body=\"ok\" follow=false insecure=true host=api.local")?
+    assert b == Target {
+        protocol: "http", host: "2001:db8::1", port: "8080", url: "http://[2001:db8::1]:8080/health?x=1",
+        method: "HEAD", status: "2xx,301", body: "ok", no_follow: true, insecure: true, host_header: "api.local",
+    }
+
+    assert p("dns:///example.com")? == Target { protocol: "dns", name: "example.com", record_type: "A" }
+    assert p("dns:///example.com")?.key() == "dns:///example.com"
+    let c = p("dns://10.0.0.53/example.com. type=mx expect=mail")?
+    assert c == Target { protocol: "dns", host: "10.0.0.53", port: "53", name: "example.com", record_type: "MX", expect: "mail" }
+    assert c.key() == "dns://10.0.0.53:53/example.com"
+    assert p("dns://[::1]:5353/x.test")?.key() == "dns://[::1]:5353/x.test"
+}
+
+test "only a quote and a backslash are escapes" {
+    let t = p(r#"https://h/ body="\"database\":\s*\"ok\" \\d+""#)?
+    assert t.body == r#""database":\s*"ok" \d+"#
+}
+
+test "a URL cannot smuggle a second request line" {
+    assert p("\"http://h/a b\"")?.url == "http://h/a%20b"
+    assert p("http://h/caf\u{e9}")?.url == "http://h/caf%C3%A9"
+    assert (try p("\"http://h/a\nX: y\"")).is_err()
+}
+
+test "target lists: comments, groups and line numbers" {
+    let text = "# comment\nexample.com:443\n\n[group:web]\nweb1:80\r\nicmp://10.0.0.1\n[group: db ]\ndb1:5432\n"
+    let got = read(text, "t", "tcp", "80", "")?
+    let want = [("tcp://example.com:443", ""), ("tcp://web1:80", "web"), ("icmp://10.0.0.1", "web"), ("tcp://db1:5432", "db")]
+    assert got.len() == 4
+    for i in 0..4 {
+        assert got[i].key() == want[i].0
+        assert got[i].group == want[i].1
+    }
+    for t in read(text, "t", "tcp", "80", "all")? { assert t.group == "all" }
+
+    let msg = try { let _ = read("ok:1\nftp://x\n", "list.txt", "tcp", "80", "")?; "" } catch { urlchecker.Error { msg } => msg.clone() }
+    assert msg.starts_with("list.txt:2: ")
+}
+
+test "equality sees labels, and a duplicate target is named" {
+    let a = p(r#"icmp://h {n="1"}"#)?
+    let b = p(r#"icmp://h {n="2"}"#)?
+    assert !(a == b)
+    assert a == p(r#"icmp://h {n="1"}"#)?
+    let msg = try { unique([a.clone(), b.clone()])?; "" } catch { urlchecker.Error { msg } => msg.clone() }
+    assert msg.contains("icmp://h")
+    unique([a.clone()])?
+}
+
+test "no line makes the parser trap" (seed: u64, mut t: std.Tape) {
+    let alphabet = ["a", "1", ":", "/", "//", "[", "]", "{", "}", "\"", "\\", "=", ",", " ", "%", "?", "#", "@", ".", "-", "\u{e9}",
+        "http://", "dns://", "icmp://", " size=", " {a=\"", "\"}"]
+    for _ in 0..200 {
+        let line = ""
+        for _ in 0..t.pick(14) { line.push(alphabet[t.pick(27)]) }
+        let r = try p(line)
+        // Whatever parses must parse again to the same thing.
+        let same = if r is .Ok(x) { p(line)? == x } else { true }
+        assert same
+    }
+}
+
+test "patterns in Go's syntax" {
+    let yes = [
+        (r#"{"status""#, r#"{"status":1}"#), (r"a{2}b{1,}c{0,3}", "aabb"), (r"^\Qa.b{1}\E$", "a.b{1}"), (r"x{,3}", "x{,3}"), (r"}", "}"),
+        (r"[{}]{2}", "{}"), (r"[]a]", "]"), (r"[[:digit:]]{3}", "123"), (r"\{\d+\}", "{42}"), (r"\x{41}", "A"), (r"\Q[", "["), (r"^é{2}$", "éé"),
+    ]
+    for c in yes { assert compile(c.0)?.is_match_bytes_at(std.bytes.of_str(c.1), 0) }
+    assert !compile(r"^\Qa.b\E$")?.is_match_bytes_at("axb", 0)
+    for bad in ["(", "[a", r"\"] { assert (try compile(bad)).is_err() }
+}

@@ -1,0 +1,9 @@
+namespace urlchecker.net
+
+test "hosts files" {
+    let text = "127.0.0.1\tlocalhost lo # local\n::1 localhost\n# 9.9.9.9 no\n10.0.0.1  Web.Example.com web\n"
+    assert hosts_entries(text, "localhost") == ["127.0.0.1", "::1"]
+    assert hosts_entries(text, "web.example.com.") == ["10.0.0.1"]
+    assert hosts_entries(text, "local").is_empty()
+    assert hosts_entries(text, "no").is_empty()
+}

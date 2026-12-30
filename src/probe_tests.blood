@@ -1,0 +1,89 @@
+namespace urlchecker.probe
+
+test "status specs" {
+    let yes = [("", 200u16), ("", 399), ("200", 200), ("2xx", 204), ("200-299", 250), ("301,404", 404), ("5xx,200", 503), ("4x4", 414)]
+    for c in yes { assert status_matches(c.0, c.1) }
+    let no = [("", 400u16), ("", 199), ("200", 201), ("2xx", 301), ("200-299", 300), ("301,404", 302), ("200", 0)]
+    for c in no { assert !status_matches(c.0, c.1) }
+}
+
+/// Answers one HTTP/2 request on `listener`, in cleartext, with `body` in frames of 16 KiB.
+priv fn h2_server(listener: std.os.Fd, status: str, body: Vec<u8>)
+    needs { std.sys.Net } fails { std.sys.IoError, http.H2Error } {
+    let fd = std.sys.Net.accept(listener)?
+    defer std.sys.Net.close_quiet(move fd)
+    let out = std.bytes.Bytes.new()
+    let rx = std.bytes.Bytes.new()
+    let h = http.H2Conn.open(.Server, http.H2Config { max_send_body: 8_388_608 }, mut out)
+    let answered = false
+    loop {
+        let at: u64 = 0
+        while h.receive(rx.view_of(), mut at, mut out)? is .Some(ev) {
+            if ev is .Message { stream, .. } {
+                let m = http.H2Message { headers: [http.H2Field.new(":status", std.bytes.of_str(status)), http.H2Field.new("location", "/next")], body: body.clone() }
+                h.respond(stream, move m, mut out)?
+                answered = true
+            }
+        }
+        rx.consume(at)
+        if out.len() > 0 { std.sys.Net.send(fd, out.view_of())? }
+        out.clear()
+        if answered && h.active() == 0 { return }
+        if std.sys.Net.recv_upto(fd, mut rx, 65_536)? == 0 { return }
+    }
+}
+
+/// Runs one HTTP/2 exchange against `h2_server`; returns what the client saw.
+priv fn h2_round(status: str, body: Vec<u8>) -> (HttpInfo, u64, Option<str>)
+    needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, urlchecker.native.C } fails { urlchecker.Error, std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+    let info = HttpInfo {}
+    let got = std.bytes.Bytes.new()
+    let location: Option<str> = .None
+    // The listener's backlog takes the connection before the server runs.
+    let deadline = std.sys.Clock.now() + 10_000_000_000
+    let url = http.parse_url("https://h2.test/x?y=1") catch { _ => fail urlchecker.Error { msg: "url" } }
+    let w = new_wire(urlchecker.net.connect([std.sys.SocketAddr.localhost(port)], deadline)?, false, false, "h2.test", deadline)?
+    scope {
+        let server = fork { let done: Option<()> = try h2_server(listener, status, body); done.is_some() }
+        let hop = try exchange_h2(w, url, "GET", "h2.test", mut info, mut got)
+        close_wire(move w)
+        let _ = server.join()
+        location = hop?.location
+    }
+    (info, got.len(), location)
+}
+
+test "HTTP/2: status, headers, and a body larger than the flow-control window" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, urlchecker.native.C } {
+        let small = h2_round("302", b"moved".to_vec())?
+        assert small.0.status == 302 && small.0.version == 2.0 && small.1 == 5
+        assert small.2 == .Some("/next")
+        let large = h2_round("200", Vec.filled(300_000, 'x'))?
+        assert large.0.status == 200 && large.1 == 300_000
+        // Only the first MiB is read; that is not an error.
+        let huge = h2_round("200", Vec.filled(2_000_000, 'x'))?
+        assert huge.1 == MAX_BODY
+    }
+}
+
+test "the TLS client refuses garbage instead of crashing" (seed: u64, mut t: std.Tape) {
+    provide { urlchecker.native.C } {
+        for _ in 0..20 {
+            let c = urlchecker.native.Tls.open("localhost", true)?
+            defer c.close()
+            let _ = try c.handshake()
+            let hello = std.bytes.Bytes.new()
+            c.take(mut hello)
+            assert hello.len() > 100
+            let junk: Vec<u8> = [22, 3, 3, 0, 60]
+            for _ in 0..60 { junk.push(t.pick(256).to_u8()) }
+            c.feed(junk)?
+            assert !((try c.handshake()) is .Ok(true))
+            assert c.not_after() == 0
+        }
+        assert (try urlchecker.native.Roots.from_pem(b"not a pem")).is_err()
+    }
+}

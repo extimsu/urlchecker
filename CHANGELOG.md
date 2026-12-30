@@ -5,6 +5,41 @@ All notable changes to urlchecker. The format follows
 [semantic versioning](https://semver.org/). The Helm chart has its own version;
 its changes are in `charts/urlchecker/Chart.yaml` (`artifacthub.io/changes`).
 
+## [0.4.0] - 2026-12-30
+
+Rewritten from Go to [Blood](https://github.com/anomalyco/blood). Flags, config
+keys, target syntax, exit codes and the `urlchecker_*` metrics stay the same.
+Blood is pre-alpha; read "Blood, and what it means for production" in the README
+before you upgrade. The Go version lives on in the
+[`go` branch](https://github.com/extimsu/urlchecker/tree/go).
+
+### Changed
+
+- **Breaking:** `urlchecker_build_info` has the label `bloodversion` instead of
+  `goversion`.
+- **Breaking:** binaries need glibc 2.34 or later on Linux, so they no longer run
+  on Alpine. The image is built on `distroless/base-debian13:nonroot`.
+- On Linux, names are resolved from `/etc/hosts` and `/etc/resolv.conf` directly,
+  so a silent name server can't hold a check past its timeout. NSS modules such as
+  mDNS are not consulted.
+- An HTTP target with a port above 65535 is refused at startup.
+- A negative duration in a flag is refused at startup, as in the config file.
+- Log timestamps are in UTC.
+- `--workers` is capped at 1000.
+- Config files with YAML merge keys (`<<`) or more than one document are refused.
+- Ports must be numbers: `host:ssh` no longer works.
+- A PTR check asks the name server only, not `/etc/hosts`.
+- A redirect to a URL with a user name or password fails the check.
+- `SSL_CERT_FILE` and `SSL_CERT_DIR` work on macOS too.
+- The release has one SBOM instead of one per archive.
+- Error messages are worded differently.
+
+### Removed
+
+- **Breaking:** builds for Windows, Intel Macs and 32-bit ARM. Blood or the pinned
+  AWS-LC archives don't cover them.
+- **Breaking:** the `go_*` and `process_*` metrics.
+
 ## [0.3.0] - 2026-11-24
 
 ### Added
@@ -81,5 +116,6 @@ its changes are in `charts/urlchecker/Chart.yaml` (`artifacthub.io/changes`).
 - `--ping-interval`.
 - The official Helm chart, published to `oci://ghcr.io/extimsu/charts/urlchecker`.
 
+[0.4.0]: https://github.com/extimsu/urlchecker/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/extimsu/urlchecker/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/extimsu/urlchecker/releases/tag/v0.2.0

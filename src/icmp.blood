@@ -1,0 +1,136 @@
+/// ICMP echo for IPv4 and IPv6.
+namespace urlchecker.icmp
+
+/// Sends echo requests to one address.
+pub linear struct Pinger {
+    pub sock: urlchecker.native.IcmpSocket
+    pub addr: std.sys.SocketAddr
+    priv id: u16
+    priv seq: u16
+    priv payload: Vec<u8>
+}
+
+/// `size` payload bytes; 0 sends "urlchecker".
+pub fn payload(size: u64) -> Vec<u8> {
+    if size == 0 { return b"urlchecker".to_vec() }
+    let out: Vec<u8> = []
+    for i in 0..size { out.push((i % 256).to_u8()) }
+    out
+}
+
+/// The address to ping: IPv4 first, unless `version` says otherwise.
+pub fn resolve(host: str, version: str, deadline: u64) -> std.sys.SocketAddr
+    needs { std.tasks.Tasks, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { urlchecker.Error } {
+    let addrs = urlchecker.net.resolve(host, 0, version, deadline)?
+    for a in addrs { if a.is_v4() { return a } }
+    addrs[0]
+}
+
+/// Opens a socket to `addr`; `df` forbids fragmenting. Close it with `close`.
+pub fn Pinger.open(addr: std.sys.SocketAddr, size: u64, df: bool) -> Pinger
+    needs { urlchecker.native.C, std.sys.Random, std.sys.Net } fails { urlchecker.Error } {
+    let r = std.sys.Random.bytes(2) catch { _ => fail urlchecker.Error { msg: "no random bytes" } }
+    let id = std.bytes.load_u16_be(r, 0)
+    let sock = urlchecker.native.icmp_open(addr.is_v6(), df)?
+    // Connected, the kernel hands over only this peer's packets. Otherwise every raw socket would
+    // see every ping on the host.
+    if (try std.sys.Net.connect_fd(sock.fd, addr)) is .Err(e) {
+        sock.close()
+        fail urlchecker.net.failed("ping ${addr.ip()}", e)
+    }
+    Pinger { sock: move sock, addr, id, seq: 0, payload: payload(size) }
+}
+
+pub fn Pinger.close(move p: Pinger) needs { std.sys.Net } {
+    let Pinger { sock, .. } = p
+    sock.close()
+}
+
+/// Sends the next echo request; returns its sequence number.
+pub fn Pinger.send(mut p: Pinger) -> u16 needs { std.sys.Net } fails { urlchecker.Error } {
+    p.seq = if p.seq == std.u16.MAX { 0 } else { p.seq + 1 }
+    let req = std.bytes.Bytes.new()
+    req.push_bytes(echo_request(p.addr.is_v6(), p.id, p.seq, p.payload))
+    // With df=true this fails with "message too long" when the packet exceeds the interface MTU.
+    let _ = std.sys.Net.send_from(p.sock.fd, req, 0) catch {
+        e => fail urlchecker.net.failed("ping ${p.addr.ip()}", e),
+    }
+    p.seq
+}
+
+/// Reads the packets that have arrived; true when one answers the last request.
+pub fn Pinger.poll(p: Pinger) -> bool needs { std.sys.Net } fails { urlchecker.Error } {
+    let buf = std.bytes.Bytes.new()
+    // Bounded: a raw socket sees every ICMP packet on the host, which may arrive without end.
+    for _ in 0..64 {
+        buf.clear()
+        match (try std.sys.Net.recv_from(p.sock.fd, mut buf, p.payload.len() + 128)) {
+            .Ok(info) => {
+                if info.addr.ip() == p.addr.ip() && answers(p.addr.is_v6(), if p.sock.raw { .Some(p.id) } else { .None }, p.seq, buf.view_of()) {
+                    return true
+                }
+            },
+            .Err(e) => {
+                if e.kind is .WouldBlock { return false }
+                fail urlchecker.net.failed("ping ${p.addr.ip()}", e)
+            },
+        }
+    }
+    false
+}
+
+/// Sends one request and waits for its reply; returns the round-trip time in nanoseconds.
+pub fn Pinger.ping(mut p: Pinger, timeout: u64) -> u64
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { urlchecker.Error } {
+    let start = std.sys.Clock.now()
+    let _ = p.send()?
+    loop {
+        let ready = urlchecker.net.wait(p.sock.fd, false, start + timeout) catch {
+            e => fail urlchecker.net.failed("ping", e),
+        }
+        if !ready { fail urlchecker.net.timed_out("ping ${p.addr.ip()}") }
+        if p.poll()? { return std.sys.Clock.now() - start }
+    }
+}
+
+/// RFC 1071 checksum.
+priv fn checksum(data: [u8]) -> u16 {
+    let sum: u64 = 0
+    let i: u64 = 0
+    while i < data.len {
+        sum += data[i].to_u64() * 256 + (if i + 1 < data.len { data[i + 1].to_u64() } else { 0 })
+        i += 2
+    }
+    while sum > 0xffff { sum = sum % 65_536 + sum / 65_536 }
+    (0xffff - sum).to_u16()
+}
+
+priv fn echo_request(v6: bool, id: u16, seq: u16, data: [u8]) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_byte(if v6 { 128 } else { 8 })
+    b.push_byte(0)
+    b.push_u16_be(0)
+    b.push_u16_be(id)
+    b.push_u16_be(seq)
+    b.push_bytes(data)
+    let out = b.view_of().to_vec()
+    // The kernel fills in the ICMPv6 checksum: it covers the source address.
+    if !v6 {
+        let sum = checksum(out)
+        out[2] = (sum / 256).to_u8()
+        out[3] = (sum % 256).to_u8()
+    }
+    out
+}
+
+/// Whether `packet` is the echo reply for `seq`, and for `id` when given. A raw socket sees every
+/// reply on the host, so it matches the ID; the kernel sets and filters it on a datagram socket.
+pub fn answers(v6: bool, id: Option<u16>, seq: u16, packet: [u8]) -> bool {
+    let at: u64 = 0
+    // IPv4 raw sockets, and datagram ones on macOS, deliver the IP header too.
+    if !v6 && packet.len > 0 && packet[0] / 16 == 4 { at = (packet[0] % 16).to_u64() * 4 }
+    if packet.len < at + 8 { return false }
+    if packet[at] != (if v6 { 129 } else { 0 }) || packet[at + 1] != 0 { return false }
+    if id is .Some(want) { if std.bytes.load_u16_be(packet, at + 4) != want { return false } }
+    std.bytes.load_u16_be(packet, at + 6) == seq
+}

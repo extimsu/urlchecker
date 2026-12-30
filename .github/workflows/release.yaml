@@ -5,27 +5,63 @@ on:
     tags: ["v*"]
 
 permissions:
-  contents: write  # GitHub release
-  packages: write  # ghcr.io image
-  id-token: write  # cosign keyless signing
+  contents: read
+
+env:
+  IMAGE: ghcr.io/extimsu/urlchecker
 
 jobs:
+  test:
+    uses: ./.github/workflows/ci.yaml
+
+  build:
+    needs: test
+    strategy:
+      matrix:
+        include:
+          - { os: ubuntu-latest, platform: linux_amd64 }
+          - { os: ubuntu-24.04-arm, platform: linux_arm64 }
+          - { os: macos-latest, platform: darwin_arm64 }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: build
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}" COMMIT="${GITHUB_SHA::7}" DATE=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+          export VERSION COMMIT DATE
+          mkdir -p dist
+          if [ "$RUNNER_OS" = Linux ]; then
+            # In the image, so that the binary needs the same old glibc everywhere.
+            docker build --target bin -o dist --build-arg VERSION --build-arg COMMIT --build-arg DATE .
+          else
+            hack/install-blood.sh "$HOME/blood"
+            PATH="$HOME/blood:$PATH" hack/build.sh dist/urlchecker
+          fi
+          dist/urlchecker --version
+          tar czf "urlchecker_${VERSION}_${{ matrix.platform }}.tar.gz" LICENSE README.md CHANGELOG.md -C dist urlchecker
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ matrix.platform }}
+          path: urlchecker_*.tar.gz
+          if-no-files-found: error
+
   release:
+    needs: build
     runs-on: ubuntu-latest
+    permissions:
+      contents: write  # GitHub release
+      packages: write  # ghcr.io image
+      id-token: write  # cosign keyless signing
     env:
       DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          fetch-depth: 0
-      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
-        with:
-          go-version: stable
-      - run: go test -race ./...
-      - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+          path: dist
+          merge-multiple: true
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
       - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
-      - uses: anchore/sbom-action/download-syft@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
       - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ghcr.io
@@ -38,9 +74,45 @@ jobs:
         with:
           username: ${{ secrets.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
-      - uses: goreleaser/goreleaser-action@a4f02ab5355a589de60d917a659ce617ed19b3de # v7.3.0
-        with:
-          version: v2.20.3
-          args: release --clean
+      - name: SBOM, checksums and signature
+        run: |
+          python3 hack/sbom.py "${GITHUB_REF_NAME#v}" > "dist/urlchecker_${GITHUB_REF_NAME#v}.spdx.json"
+          cd dist
+          sha256sum ./* | sed "s# \./# #" > ../checksums.txt && mv ../checksums.txt .
+          cosign sign-blob --bundle=checksums.txt.sigstore.json checksums.txt --yes
+      - name: image
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          for arch in amd64 arm64; do
+            mkdir -p "ctx/linux/$arch"
+            tar xzf "dist/urlchecker_${version}_linux_$arch.tar.gz" -C "ctx/linux/$arch" urlchecker
+          done
+          tags=("$version")
+          # A pre-release such as 1.2.0-rc.1 moves no other tag.
+          case "$version" in *-*) ;; *) tags+=("${version%.*}" latest) ;; esac
+          args=()
+          for t in "${tags[@]}"; do
+            args+=(-t "$IMAGE:$t")
+            [ -z "$DOCKERHUB_USERNAME" ] || args+=(-t "docker.io/extim/urlchecker:$t")
+          done
+          for kv in "title=urlchecker" "description=TCP, UDP, ICMP, HTTP(S) and DNS checks and Prometheus exporter" \
+              "source=https://github.com/extimsu/urlchecker" "version=$version" "revision=$GITHUB_SHA" "licenses=MIT"; do
+            args+=(--label "org.opencontainers.image.$kv" --annotation "index:org.opencontainers.image.$kv")
+          done
+          docker buildx build --platform linux/amd64,linux/arm64 -f Dockerfile.release "${args[@]}" \
+            --push --metadata-file meta.json ctx
+          digest=$(jq -r '."containerimage.digest"' meta.json)
+          cosign sign --yes "$IMAGE@$digest"
+          [ -z "$DOCKERHUB_USERNAME" ] || cosign sign --yes "docker.io/extim/urlchecker@$digest"
+      - name: GitHub release
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          # The changelog section of this version, then how to verify.
+          awk -v v="## [$version]" 'index($0, "## [") == 1 { on = index($0, v) == 1; next } on' CHANGELOG.md > notes.md
+          grep -q . notes.md || { echo "CHANGELOG.md has no section for $version"; exit 1; }
+          printf '%s\n' "Images: \`$IMAGE:$version\`. Verify a signature with" \
+            "\`cosign verify $IMAGE:$version --certificate-identity-regexp 'https://github.com/extimsu/urlchecker/' --certificate-oidc-issuer https://token.actions.githubusercontent.com\`." >> notes.md
+          pre=(); case "$version" in *-*) pre=(--prerelease) ;; esac
+          gh release create "$GITHUB_REF_NAME" dist/* --verify-tag --generate-notes --notes-file notes.md "${pre[@]}"

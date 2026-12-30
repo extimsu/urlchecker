@@ -1,0 +1,37 @@
+namespace urlchecker.duration
+
+test "durations parse like Go" {
+    assert parse("0")? == 0
+    assert parse("500ms")? == 500 * MS
+    assert parse("5s")? == 5 * SEC
+    assert parse("1m30s")? == 90 * SEC
+    assert parse("1.5h")? == 5400 * SEC
+    assert parse("-2s")? == 0 - 2 * SEC
+    assert parse("1.5us")? == 1500
+    assert parse(".5s")? == 500 * MS
+}
+
+test "bad durations are refused, not trapped" {
+    for s in ["", "-", "5", "s", "5x", "1 s", ".s", "9999999999999h", "99999999999999999999s", "abc"] {
+        assert (try parse(s)).is_err()
+    }
+}
+
+test "durations print like Go" {
+    assert format(0) == "0s"
+    assert format(30 * SEC) == "30s"
+    assert format(60 * SEC) == "1m0s"
+    assert format(1500 * MS) == "1.5s"
+    assert format(3_661_000_000_000) == "1h1m1s"
+    assert format(250) == "250ns"
+    assert format(1500) == "1.5µs"
+    assert format(0 - 5 * MS) == "-5ms"
+}
+
+test "format and parse agree" (seed: u64, mut t: std.Tape) {
+    let n = t.pick(9_000_000_000_000_000).to_i64()
+    let back = parse(format(n))?
+    // Fractions pass through a float, as in Go: allow the last nanosecond.
+    let diff = if back > n { back - n } else { n - back }
+    assert diff <= 1
+}

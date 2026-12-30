@@ -1,0 +1,497 @@
+/// Check targets. A target line is the target, optional `key=value` options and an optional
+/// label block:
+///
+///   host | host:port | tcp://host:port | udp://host:port | icmp://host
+///   http://host[:port]/path | https://host[:port]/path | dns://[resolver[:port]]/name
+///   icmp://10.0.0.1 size=1472 df=true {node="worker-1"}
+///   https://api.example.com/health status=200 body="ok" {team="api"}
+namespace urlchecker.target
+
+pub const PROTOCOLS: [str; 6] = ["tcp", "udp", "icmp", "http", "https", "dns"]
+priv const DNS_TYPES: [str; 8] = ["A", "AAAA", "CNAME", "MX", "NS", "TXT", "SRV", "PTR"]
+
+/// One `name="value"` label. A target keeps its labels sorted by name.
+@derive(Eq)
+pub struct Label { pub name: str, pub value: str }
+
+/// One thing to check.
+@derive(Eq)
+pub struct Target {
+    pub protocol: str
+    /// Host name or IP, without brackets. Empty for `dns:///name`.
+    pub host: str = ""
+    /// Empty for icmp; the resolver port for dns.
+    pub port: str = ""
+    pub group: str = ""
+    /// http and https: the full URL.
+    pub url: str = ""
+    /// dns: the name to look up.
+    pub name: str = ""
+
+    /// `timeout=` in nanoseconds; 0 means the global timeout.
+    pub timeout: i64 = 0
+    /// "4", "6" or "" (prefer IPv4).
+    pub ip_version: str = ""
+    /// ICMP payload bytes; 0 means the default payload.
+    pub size: u64 = 0
+    /// ICMP with the don't-fragment bit (Linux).
+    pub df: bool = false
+
+    pub method: str = ""
+    /// 200, 2xx, 200-299 or a comma list.
+    pub status: str = ""
+    /// A regular expression the body must match.
+    pub body: str = ""
+    pub insecure: bool = false
+    pub no_follow: bool = false
+    pub host_header: str = ""
+
+    pub record_type: str = ""
+    /// A regular expression one DNS answer must match.
+    pub expect: str = ""
+
+    pub labels: Vec<Label> = []
+}
+
+pub fn Target.is_http(t: Target) -> bool { t.protocol == "http" || t.protocol == "https" }
+
+/// The address to dial: "host:port", "[v6]:port", or the host for ICMP.
+pub fn Target.addr(t: Target) -> str {
+    if t.port.is_empty() { t.host.clone() } else { join_host_port(t.host, t.port) }
+}
+
+/// The DNS server of a dns target, or "" for the system resolver.
+pub fn Target.resolver(t: Target) -> str {
+    if t.host.is_empty() { "" } else { join_host_port(t.host, t.port) }
+}
+
+/// Identifies a target across reloads.
+pub fn Target.key(t: Target) -> str {
+    if t.is_http() { return t.url.clone() }
+    if t.protocol == "dns" { return "dns://${t.resolver()}/${t.name}" }
+    "${t.protocol}://${t.addr()}"
+}
+
+/// The value that identifies the target on its metrics: the `url` label of the check metrics, or
+/// the `host` label of the ICMP metrics.
+pub fn Target.metric_name(t: Target) -> str {
+    if t.protocol == "icmp" { return t.host.clone() }
+    if t.is_http() || t.protocol == "dns" { return t.key() }
+    t.addr()
+}
+
+pub fn join_host_port(host: str, port: str) -> str {
+    if host.contains(":") || host.contains("%") { "[$host]:$port" } else { "$host:$port" }
+}
+
+/// "host:port" or "[v6]:port" split in two; `.None` when there is no port or the form is wrong.
+pub fn split_host_port(s: str) -> Option<(str, str)> {
+    let colon = s.rfind(":") catch { std.NotFound {} => return .None }
+    if s.starts_with("[") {
+        let close = s.find("]") catch { std.NotFound {} => return .None }
+        if close + 1 != colon { return .None }
+        let host = s[1..close].clone()
+        if host.contains("[") { return .None }
+        return .Some((host, s[colon + 1..s.len()].clone()))
+    }
+    let host = s[0..colon].clone()
+    if host.contains(":") || s.contains("[") || s.contains("]") { return .None }
+    .Some((host, s[colon + 1..s.len()].clone()))
+}
+
+/// The options valid for a protocol, sorted.
+priv fn option_names(protocol: str) -> str {
+    match protocol {
+        "icmp" => "df, ip, size, timeout",
+        "http" | "https" => "body, follow, host, insecure, ip, method, status, timeout",
+        "dns" => "expect, ip, timeout, type",
+        _ => "ip, timeout",
+    }
+}
+
+pub fn parse_bool(v: str) -> bool fails { urlchecker.Error } {
+    match v {
+        "1" | "t" | "T" | "true" | "TRUE" | "True" => true,
+        "0" | "f" | "F" | "false" | "FALSE" | "False" => false,
+        _ => fail urlchecker.Error { msg: "want true or false" },
+    }
+}
+
+/// Rewrites what Go's syntax allows and the regex package does not: a `{` that starts no repetition
+/// is a literal, as in `{"status"`, and `\Q...\E` quotes.
+priv fn portable(pattern: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let n = pattern.len()
+    let i: u64 = 0
+    let class = false
+    while i < n {
+        let c = pattern.byte(i)
+        if c == '\\' && i + 1 < n {
+            let next = pattern.byte(i + 1)
+            if next == 'Q' && !class {
+                let rest = pattern[i + 2..n].clone()
+                let len = rest.find("\\E") ?? rest.len()
+                for j in 0..len {
+                    if rest.byte(j) < 128 && !std.text.is_ascii_alnum(rest.byte(j)) { out.push_byte('\\') }
+                    out.push_byte(rest.byte(j))
+                }
+                i += 2 + len + 2
+                continue
+            }
+            out.push_byte(c)
+            out.push_byte(next)
+            i += 2
+            // \p{Greek}, \x{1F600}
+            if (next == 'p' || next == 'P' || next == 'x') && i < n && pattern.byte(i) == '{' {
+                while i < n && pattern.byte(i) != '}' {
+                    out.push_byte(pattern.byte(i))
+                    i += 1
+                }
+            }
+            continue
+        }
+        if class {
+            // [:alpha:] inside a class
+            if c == '[' && i + 1 < n && pattern.byte(i + 1) == ':' {
+                let rest = pattern[i..n].clone()
+                if (try rest.find(":]")) is .Ok(end) {
+                    out.push_str(rest[0..end + 2])
+                    i += end + 2
+                    continue
+                }
+            }
+            if c == ']' { class = false }
+        } else if c == '[' {
+            class = true
+            out.push_byte(c)
+            i += 1
+            if i < n && pattern.byte(i) == '^' { out.push_byte('^'); i += 1 }
+            // A ] that comes first is a member.
+            if i < n && pattern.byte(i) == ']' { out.push_str("\\]"); i += 1 }
+            continue
+        } else if (c == '{' && !repeats(pattern, i)) || c == '}' && !closes(pattern, i) {
+            out.push_byte('\\')
+        }
+        out.push_byte(c)
+        i += 1
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Whether the `{` at `at` starts `{2}`, `{2,}` or `{2,5}`.
+priv fn repeats(p: str, at: u64) -> bool {
+    let i = at + 1
+    let digits: u64 = 0
+    while i < p.len() && std.text.is_ascii_digit(p.byte(i)) { digits += 1; i += 1 }
+    if digits == 0 { return false }
+    if i < p.len() && p.byte(i) == ',' {
+        i += 1
+        while i < p.len() && std.text.is_ascii_digit(p.byte(i)) { i += 1 }
+    }
+    i < p.len() && p.byte(i) == '}'
+}
+
+/// Whether the `}` at `at` ends a repetition.
+priv fn closes(p: str, at: u64) -> bool {
+    let i = at
+    while i > 0 {
+        i -= 1
+        let c = p.byte(i)
+        if c == '{' { return repeats(p, i) }
+        if c != ',' && !std.text.is_ascii_digit(c) { return false }
+    }
+    false
+}
+
+/// Compiles a pattern the way every matcher in the program does: linear time, no backtracking, so
+/// a pattern from a config file cannot hang a check.
+pub fn compile(pattern: str) -> regex.Matcher fails { urlchecker.Error } {
+    regex.Matcher.compile(portable(pattern), regex.CompileOptions { budget: .Runtime }) catch {
+        regex.Refused { why, .. } => fail urlchecker.Error { msg: "invalid regular expression: $why" },
+    }
+}
+
+/// Whether `s` is a comma list of 200, 2xx or 200-299.
+priv fn valid_status_spec(s: str) -> bool {
+    for part in s.split(",") {
+        let p = part
+        if p.len() != 3 && p.len() != 7 { return false }
+        for i in 0..p.len() {
+            let c = p.byte(i)
+            let ok = match i {
+                0 | 4 => c >= '1' && c <= '5',
+                1 | 2 => std.text.is_ascii_digit(c) || c == 'x',
+                3 => c == '-',
+                _ => std.text.is_ascii_digit(c),
+            }
+            if !ok { return false }
+        }
+    }
+    true
+}
+
+/// Applies one option. The caller has checked that the option belongs to the protocol.
+priv fn set_option(mut t: Target, k: str, v: str) fails { urlchecker.Error } {
+    match k {
+        "timeout" => {
+            let d = urlchecker.duration.parse(v) ?? 0
+            if d <= 0 { fail urlchecker.Error { msg: "want a positive duration like 2s" } }
+            t.timeout = d
+        },
+        "ip" => {
+            if v != "4" && v != "6" { fail urlchecker.Error { msg: "want 4 or 6" } }
+            t.ip_version = v.clone()
+        },
+        "size" => {
+            let n = std.num.parse_u64(v) ?? 65_001
+            if n > 65_000 { fail urlchecker.Error { msg: "want payload bytes from 0 to 65000" } }
+            t.size = n
+        },
+        "df" => t.df = parse_bool(v)?,
+        "method" => {
+            let m = std.text.upper(v)
+            if m.is_empty() { fail urlchecker.Error { msg: "want an HTTP method like GET or HEAD" } }
+            for i in 0..m.len() {
+                if !std.text.is_ascii_upper(m.byte(i)) { fail urlchecker.Error { msg: "want an HTTP method like GET or HEAD" } }
+            }
+            t.method = m
+        },
+        "status" => {
+            let spec = std.text.lower(v.replace(" ", ""))
+            if !valid_status_spec(spec) { fail urlchecker.Error { msg: "want codes like 200, 2xx, 200-299 or 200,301" } }
+            t.status = spec
+        },
+        "body" => {
+            let _ = compile(v)?
+            t.body = v.clone()
+        },
+        "insecure" => t.insecure = parse_bool(v)?,
+        "follow" => t.no_follow = !parse_bool(v)?,
+        "host" => {
+            // The value goes into a request header: a line break would start another header.
+            for i in 0..v.len() {
+                if v.byte(i) <= ' ' || v.byte(i) == 127 { fail urlchecker.Error { msg: "want a host name" } }
+            }
+            t.host_header = v.clone()
+        },
+        "type" => {
+            let ty = std.text.upper(v)
+            let known = false
+            for d in DNS_TYPES { if d == ty { known = true } }
+            if !known { fail urlchecker.Error { msg: "want one of ${std.text.join(DNS_TYPES.to_vec(), ", ")}" } }
+            t.record_type = ty
+        },
+        "expect" => {
+            let _ = compile(v)?
+            t.expect = v.clone()
+        },
+        _ => fail urlchecker.Error { msg: "unknown option" },
+    }
+}
+
+/// Reads one target line. `def_proto` and `def_port` apply when the target has no protocol prefix
+/// or no port.
+pub fn parse(line: str, def_proto: str, def_port: str) -> Target fails { urlchecker.Error } {
+    let parts = split_line(line)?
+    let s = parts.target
+    let t = parse_target(s, def_proto, def_port)?
+    let seen: Vec<str> = []
+    let valid = option_names(t.protocol)
+    let names = valid.split(", ")
+    for kv in parts.options {
+        let k = kv.name
+        if !names.contains(k) {
+            fail urlchecker.Error { msg: "target \"$s\": unknown option \"$k\" for ${t.protocol} (valid: $valid)" }
+        }
+        if seen.contains(k) { fail urlchecker.Error { msg: "target \"$s\": option \"$k\" set twice" } }
+        seen.push(k.clone())
+        set_option(mut t, k, kv.value) catch {
+            urlchecker.Error { msg } => fail urlchecker.Error { msg: "target \"$s\": option $k=\"${kv.value}\": $msg" },
+        }
+    }
+    t.labels = parts.labels
+    t
+}
+
+priv fn parse_target(s: str, def_proto: str, def_port: str) -> Target fails { urlchecker.Error } {
+    let proto = std.text.lower(def_proto)
+    let rest = s.clone()
+    if s.contains("://") {
+        let p = s.split_once("://") catch { std.NotFound {} => std.text.Pair { before: "", after: "" } }
+        proto = std.text.lower(p.before)
+        rest = p.after
+    }
+    let known = false
+    for p in PROTOCOLS { if p == proto { known = true } }
+    if !known {
+        fail urlchecker.Error { msg: "target \"$s\": unsupported protocol \"$proto\" (want one of ${std.text.join(PROTOCOLS.to_vec(), ", ")})" }
+    }
+    if proto == "http" || proto == "https" { return parse_http(s, proto, rest)? }
+    if proto == "dns" { return parse_dns(s, rest)? }
+
+    let t = Target { protocol: proto }
+    if split_host_port(rest) is .Some(hp) {
+        t.host = hp.0.clone()
+        t.port = hp.1.clone()
+    } else {
+        t.host = rest.trim_matches("[]")
+        t.port = def_port.clone()
+    }
+    if t.protocol == "icmp" { t.port = "" }
+    if !valid_host(t.host) { fail urlchecker.Error { msg: "target \"$s\": invalid host \"${t.host}\"" } }
+    if t.protocol != "icmp" {
+        if t.port.is_empty() { fail urlchecker.Error { msg: "target \"$s\": no port and no default port" } }
+    }
+    t
+}
+
+/// A host may hold anything a resolver could be asked for, but no space, slash or control byte.
+priv fn valid_host(h: str) -> bool {
+    if h.is_empty() { return false }
+    for i in 0..h.len() {
+        let c = h.byte(i)
+        if c <= ' ' || c == '/' || c == 127 { return false }
+    }
+    true
+}
+
+priv fn parse_http(s: str, proto: str, rest: str) -> Target fails { urlchecker.Error } {
+    let bad = urlchecker.Error { msg: "target \"$s\": want $proto://host[:port]/path, without user info or a #fragment" }
+    let end: u64 = 0
+    while end < rest.len() && rest.byte(end) != '/' && rest.byte(end) != '?' && rest.byte(end) != '#' { end += 1 }
+    let authority = rest[0..end].clone()
+    let tail = rest[end..rest.len()].clone()
+    if tail.ends_with("#") { tail = tail[0..tail.len() - 1].clone() }
+    if authority.contains("@") || tail.contains("#") { fail bad }
+    for c in ["{", "}", "<", ">", "\"", "\\", "^", "`", "|"] { if authority.contains(c) { fail bad } }
+
+    let host = authority.clone()
+    let port = ""
+    if split_host_port(authority) is .Some(hp) {
+        host = hp.0.clone()
+        port = hp.1.clone()
+    } else if authority.starts_with("[") && authority.ends_with("]") {
+        host = authority[1..authority.len() - 1].clone()
+    } else if authority.contains(":") || authority.contains("[") || authority.contains("]") {
+        fail bad
+    }
+    if !valid_host(host) { fail bad }
+    if !port.is_empty() {
+        let n = std.num.parse_u16(port) catch { _ => fail urlchecker.Error { msg: "target \"$s\": invalid port \"$port\"" } }
+        if n == 0 { fail urlchecker.Error { msg: "target \"$s\": invalid port \"$port\"" } }
+    }
+
+    let query_at = tail.find("?") ?? tail.len()
+    let path = escape(tail[0..query_at].clone(), s)?
+    if path.is_empty() { path = "/" }
+    // As in Go, a query goes out as written.
+    let query = tail[query_at..tail.len()].clone()
+    for i in 0..query.len() {
+        if query.byte(i) < ' ' || query.byte(i) == 127 { fail urlchecker.Error { msg: "target \"$s\": invalid control character in URL" } }
+    }
+    Target {
+        protocol: proto.clone(),
+        host: host.clone(),
+        port: if port.is_empty() { if proto == "http" { "80" } else { "443" } } else { port },
+        url: "$proto://$authority$path$query",
+        method: "GET",
+        status: "200-399",
+    }
+}
+
+/// Percent-encodes the bytes a request line may not carry, and refuses control bytes and broken
+/// `%` escapes. Everything else stays as written.
+pub fn escape(part: str, line: str) -> str fails { urlchecker.Error } {
+    let out = ""
+    let i: u64 = 0
+    let from: u64 = 0
+    while i < part.len() {
+        let c = part.byte(i)
+        if c < ' ' || c == 127 { fail urlchecker.Error { msg: "target \"$line\": invalid control character in URL" } }
+        if c == '%' {
+            if i + 2 >= part.len() || !std.text.is_ascii_hexdigit(part.byte(i + 1)) || !std.text.is_ascii_hexdigit(part.byte(i + 2)) {
+                fail urlchecker.Error { msg: "target \"$line\": invalid URL escape" }
+            }
+        }
+        let special = c == ' ' || c == '"' || c == '<' || c == '>' || c == '\\' || c == '^' || c == '`' || c == '{' || c == '|' || c == '}'
+        if special || c >= 128 {
+            if i > from { out.push(part[from..i]) }
+            let hex = "0123456789ABCDEF"
+            let hi = (c / 16).to_u64()
+            let lo = (c % 16).to_u64()
+            out.push("%")
+            out.push(hex[hi..hi + 1])
+            out.push(hex[lo..lo + 1])
+            from = i + 1
+        }
+        i += 1
+    }
+    if from == 0 { return part.clone() }
+    out.push(part[from..part.len()])
+    out
+}
+
+priv fn parse_dns(s: str, rest: str) -> Target fails { urlchecker.Error } {
+    let bad = urlchecker.Error { msg: "target \"$s\": want dns://[resolver[:port]]/name, e.g. dns:///example.com or dns://10.0.0.53/example.com" }
+    let p = rest.split_once("/") catch { std.NotFound {} => fail bad }
+    let resolver = p.before
+    let name = p.after
+    if name.ends_with(".") { name = name[0..name.len() - 1].clone() }
+    if !valid_host(name) { fail bad }
+    let t = Target { protocol: "dns", name: name, record_type: "A" }
+    if !resolver.is_empty() {
+        if split_host_port(resolver) is .Some(hp) {
+            t.host = hp.0.clone()
+            t.port = hp.1.clone()
+        } else {
+            t.host = resolver.trim_matches("[]")
+            t.port = "53"
+        }
+        if !valid_host(t.host) { fail bad }
+    }
+    t
+}
+
+/// Reads a target list: one target per line, `#` comments, and optional `[group:name]` section
+/// headers. `group`, when set, overrides the sections. `name` is used in error messages.
+pub fn read(text: str, name: str, def_proto: str, def_port: str, group: str) -> Vec<Target> fails { urlchecker.Error } {
+    let out: Vec<Target> = []
+    let section = ""
+    let n: u64 = 0
+    for raw in text.lines() {
+        n += 1
+        let line = raw.trim()
+        if line.is_empty() || line.starts_with("#") { continue }
+        if line.starts_with("[") && line.ends_with("]") {
+            let inner = line.trim_matches("[]")
+            if inner.contains(":") {
+                let at = inner.find(":") ?? 0
+                section = inner[at + 1..inner.len()].trim()
+                continue
+            }
+        }
+        let t = parse(line, def_proto, def_port) catch {
+            urlchecker.Error { msg } => fail urlchecker.Error { msg: "$name:$n: $msg" },
+        }
+        t.group = if group.is_empty() { section.clone() } else { group.clone() }
+        out.push(t)
+    }
+    out
+}
+
+/// `read` for a file on disk.
+pub fn read_file(path: str, def_proto: str, def_port: str, group: str) -> Vec<Target> needs { std.sys.Fs } fails { urlchecker.Error } {
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { kind, .. } => fail urlchecker.Error { msg: "open $path: $kind" },
+        std.Malformed { .. } => fail urlchecker.Error { msg: "$path: not UTF-8 text" },
+    }
+    read(text, path, def_proto, def_port, group)?
+}
+
+/// Fails with the first target that appears twice: two copies would write the same metric series.
+pub fn unique(targets: Vec<Target>) fails { urlchecker.Error } {
+    let seen: Set<str> = Set.new()
+    for t in targets {
+        if !seen.insert(t.key()) { fail urlchecker.Error { msg: "target ${t.key()} is listed twice" } }
+    }
+}

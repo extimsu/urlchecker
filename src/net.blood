@@ -1,0 +1,233 @@
+/// Name resolution and sockets with one absolute deadline, on the monotonic clock in nanoseconds.
+/// Every wait goes through `wait`, so no peer can hold a check past its deadline.
+namespace urlchecker.net
+
+/// Start the next address when the last one has not answered in this long (RFC 8305).
+priv const STAGGER_NS: u64 = 300_000_000
+
+/// An I/O failure in the words people search for.
+pub fn why(e: std.sys.IoError) -> str {
+    match e.kind {
+        .TimedOut | .WouldBlock => "i/o timeout",
+        .Denied | .NotPermitted => "permission denied",
+        .BrokenPipe => "broken pipe",
+        .UnexpectedEof => "unexpected EOF",
+        .Other { code } => {
+            if code == std.os.ECONNREFUSED { return "connection refused" }
+            if code == std.os.ECONNRESET { return "connection reset by peer" }
+            if code == std.os.EHOSTUNREACH { return "no route to host" }
+            if code == std.os.ENETUNREACH { return "network is unreachable" }
+            if code == std.os.EADDRNOTAVAIL { return "can't assign requested address" }
+            if code == std.os.EMSGSIZE { return "message too long" }
+            if code == std.os.EMFILE { return "too many open files" }
+            "I/O error $code"
+        },
+        _ => "I/O error: ${e.kind}",
+    }
+}
+
+pub fn failed(what: str, e: std.sys.IoError) -> urlchecker.Error { urlchecker.Error { msg: "$what: ${why(e)}" } }
+
+pub fn timed_out(what: str) -> urlchecker.Error { urlchecker.Error { msg: "$what: i/o timeout" } }
+
+/// The longest single wait. Between waits a check notices that the program is stopping.
+priv const SLICE_NS: u64 = 100_000_000
+
+/// Whether to stop waiting: the deadline passed, or the program is shutting down.
+priv fn over(now: u64, deadline: u64) -> bool { now >= deadline || std.tasks.scope_cancelled() }
+
+/// Waits until `fd` is readable (or writable); false when the deadline passed first.
+pub fn wait(fd: std.os.Fd, write: bool, deadline: u64) -> bool needs { std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    let p = std.sys.Poll.open()?
+    defer { let _ = try std.sys.Poll.close(mut p) }
+    let flag: std.sys.InterestFlag = if write { .Writable } else { .Readable }
+    std.sys.Poll.register_fd(mut p, fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(flag))?
+    let events: Vec<std.sys.PollEvent> = []
+    loop {
+        let now = std.sys.Clock.now()
+        if over(now, deadline) { return false }
+        events.clear()
+        if std.sys.Poll.wait(mut p, mut events, .Some(std.num.min(deadline - now, SLICE_NS)))? > 0 { return true }
+    }
+}
+
+/// The addresses of `host` with `port`, for IP version "4", "6" or "" (either).
+///
+/// On Linux this reads /etc/hosts and asks the servers in resolv.conf itself, as a static Go binary
+/// does, because the system resolver cannot be interrupted when the deadline passes.
+/// ponytail: other systems use the system resolver, so there a dead DNS server can make a check
+/// outlast its timeout. It still fails.
+pub fn resolve(host: str, port: u16, version: str, deadline: u64) -> Vec<std.sys.SocketAddr>
+    needs { std.tasks.Tasks, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { urlchecker.Error } {
+    let found: Vec<str> = []
+    if (try std.sys.SocketAddr.parse_ip(host, port)) is .Ok(_) {
+        found.push(host.clone())
+    } else {
+        found = hosts_entries(std.sys.Fs.read_text("/etc/hosts") ?? "", host)
+        if found.is_empty() {
+            found = if std.os.target() is .Linux {
+                urlchecker.dns.addresses(host, version, deadline)?
+            } else {
+                std.sys.Dns.resolve(host) catch { e => fail dns_error(host, e) }
+            }
+        }
+    }
+    let out: Vec<std.sys.SocketAddr> = []
+    for ip in found {
+        if (try std.sys.SocketAddr.parse_ip(ip, port)) is .Ok(a) {
+            if (version.is_empty() || (version == "4") == a.is_v4()) && !out.contains(a) { out.push(a) }
+        }
+    }
+    if out.is_empty() { fail urlchecker.Error { msg: "$host has no IP${if version.is_empty() { "" } else { "v" }}$version address" } }
+    out
+}
+
+/// The addresses a hosts file gives `host`.
+priv fn hosts_entries(text: str, host: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let want = host.trim_matches(".")
+    for raw in text.lines() {
+        let line = raw.replace("\t", " ")
+        let end = line.find("#") ?? line.len()
+        let ip = ""
+        for w in line[0..end].clone().split(" ") {
+            if w.is_empty() { continue }
+            if ip.is_empty() { ip = w.clone() } else if w.eq_ignore_ascii_case(want) && !out.contains(ip) { out.push(ip.clone()) }
+        }
+    }
+    out
+}
+
+priv fn dns_error(host: str, e: std.sys.DnsError) -> urlchecker.Error {
+    let msg = match e {
+        .InvalidHost { .. } => "invalid host name",
+        .NotFound { .. } => "no such host",
+        .TemporaryFailure { .. } => "temporary failure in name resolution",
+        .ServerFailure { .. } => "server misbehaving",
+        .OutOfMemory { .. } => "out of memory",
+        .Platform { code, .. } => "resolver error $code",
+    }
+    urlchecker.Error { msg: "lookup $host: $msg" }
+}
+
+pub fn port_of(port: str) -> u16 fails { urlchecker.Error } {
+    std.num.parse_u16(port) catch { _ => fail urlchecker.Error { msg: "invalid port \"$port\"" } }
+}
+
+priv linear struct Attempt { priv fd: std.os.Fd, priv id: u64 }
+
+/// Connects to the first address that answers. A silent address does not hold up the next one.
+/// The returned socket is non-blocking.
+pub fn connect(addrs: Vec<std.sys.SocketAddr>, deadline: u64) -> std.os.Fd needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { urlchecker.Error } {
+    let p = std.sys.Poll.open() catch { e => fail failed("connect", e) }
+    defer { let _ = try std.sys.Poll.close(mut p) }
+    let live: Vec<Attempt> = []
+    let won: Vec<std.os.Fd> = []
+    let err = timed_out("connect")
+    let next: u64 = 0
+    let start_next: u64 = 0
+    let events: Vec<std.sys.PollEvent> = []
+    while won.is_empty() {
+        let now = std.sys.Clock.now()
+        if over(now, deadline) { break }
+        if next < addrs.len() && (live.is_empty() || now >= start_next) {
+            let addr = addrs[next]
+            let started = try std.sys.Net.connect_start(addr)
+            match move started {
+                .Ok(.Connected { fd }) => won.push(move fd),
+                .Ok(.InProgress { fd }) => {
+                    let reg = try std.sys.Poll.register_fd(mut p, fd.borrow(), std.sys.Token { raw: next }, std.sys.Interest.of(.Writable))
+                    if reg is .Err(e) {
+                        err = failed("connect $addr", e)
+                        std.sys.Net.close_quiet(move fd)
+                    } else {
+                        live.push(Attempt { fd: move fd, id: next })
+                        start_next = now + STAGGER_NS
+                    }
+                },
+                .Err(e) => err = failed("connect $addr", e),
+            }
+            next += 1
+            continue
+        }
+        if live.is_empty() { break }
+        let until = if next < addrs.len() { std.num.min(deadline, start_next) } else { deadline }
+        events.clear()
+        let _ = std.sys.Poll.wait(mut p, mut events, .Some(std.num.min(until - now, SLICE_NS))) catch {
+            e => { err = failed("connect", e); break },
+        }
+        for ev in events {
+            let at: u64 = 0
+            while at < live.len() && live[at].id != ev.token.raw { at += 1 }
+            if at == live.len() { continue }
+            let .Ok(a) = try live.swap_remove(at) else { continue }
+            let Attempt { fd, id } = a
+            let _ = try std.sys.Poll.deregister_fd(mut p, fd.borrow())
+            if (try std.sys.Net.connect_finish(fd)) is .Err(e) {
+                err = failed("connect ${addrs[id]}", e)
+                std.sys.Net.close_quiet(move fd)
+            } else {
+                won.push(move fd)
+            }
+        }
+    }
+    live.drain_with({ move a => { let Attempt { fd, .. } = a; std.sys.Net.close_quiet(move fd) } })
+    let first = try won.pop()
+    won.drain_with({ move fd => std.sys.Net.close_quiet(move fd) })
+    match move first {
+        .Ok(fd) => {
+            if (try std.sys.Net.set_nonblocking(fd, true)) is .Err(e) {
+                std.sys.Net.close_quiet(move fd)
+                fail failed("connect", e)
+            }
+            fd
+        },
+        .Err(_) => fail err,
+    }
+}
+
+/// Opens a UDP socket to the first address there is a route to. Nothing is sent.
+pub fn connect_udp(addrs: Vec<std.sys.SocketAddr>) -> std.os.Fd needs { std.sys.Net } fails { urlchecker.Error } {
+    let err = urlchecker.Error { msg: "no address" }
+    for a in addrs {
+        match move (try std.sys.dial_udp(a)) {
+            .Ok(fd) => {
+                if (try std.sys.Net.set_nonblocking(fd, true)) is .Err(e) {
+                    std.sys.Net.close_quiet(move fd)
+                    fail failed("udp $a", e)
+                }
+                return fd
+            },
+            .Err(e) => err = failed("udp $a", e),
+        }
+    }
+    fail err
+}
+
+/// Sends all of `data`.
+pub fn send_all(fd: std.os.Fd, data: std.bytes.Bytes, deadline: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { urlchecker.Error } {
+    let from: u64 = 0
+    while from < data.len() {
+        match (try std.sys.Net.send_from(fd, data, from)) {
+            .Ok(n) => from += n,
+            .Err(e) => {
+                if !(e.kind is .WouldBlock) { fail failed("write", e) }
+                let ready = wait(fd, true, deadline) catch { w => fail failed("write", w) }
+                if !ready { fail timed_out("write") }
+            },
+        }
+    }
+}
+
+/// Appends what the peer sent, up to `max` bytes; returns 0 when it closed the connection.
+pub fn recv(fd: std.os.Fd, mut into: std.bytes.Bytes, max: u64, deadline: u64) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { urlchecker.Error } {
+    loop {
+        // Wait first: a peer that never stops sending must not get past the deadline either.
+        let ready = wait(fd, false, deadline) catch { e => fail failed("read", e) }
+        if !ready { fail timed_out("read") }
+        match (try std.sys.Net.recv_upto(fd, mut into, max)) {
+            .Ok(n) => return n,
+            .Err(e) => if !(e.kind is .WouldBlock) { fail failed("read", e) },
+        }
+    }
+}

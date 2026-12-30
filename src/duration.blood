@@ -1,0 +1,113 @@
+/// Durations written the way Go writes them ("500ms", "1m30s"), because config files, flags and
+/// target options already use that form. Values are nanoseconds in an `i64`.
+namespace urlchecker.duration
+
+pub const MS: i64 = 1_000_000
+pub const SEC: i64 = 1_000_000_000
+pub const MINUTE: i64 = 60_000_000_000
+
+/// Text that is not a duration.
+@derive(Copy, Eq, Show)
+pub struct Invalid {}
+
+/// Nanoseconds in one `unit`, or `.None` for a unit that does not exist.
+priv fn unit_ns(unit: str) -> Option<u64> {
+    match unit {
+        "ns" => .Some(1),
+        "us" | "µs" | "μs" => .Some(1_000),
+        "ms" => .Some(1_000_000),
+        "s" => .Some(1_000_000_000),
+        "m" => .Some(60_000_000_000),
+        "h" => .Some(3_600_000_000_000),
+        _ => .None,
+    }
+}
+
+/// The largest magnitude an `i64` holds.
+priv const MAX_NS: u64 = 9_223_372_036_854_775_807
+
+/// Parses `[-+]?(number unit)+`, or a bare `0`. Every step is range-checked: an overflow is
+/// `Invalid`, never a trap or a wrapped value.
+pub fn parse(s: str) -> i64 fails { Invalid } {
+    let i: u64 = 0
+    let neg = false
+    if s.len() > 0 && (s.byte(0) == '-' || s.byte(0) == '+') {
+        neg = s.byte(0) == '-'
+        i = 1
+    }
+    if s.len() == i + 1 && s.byte(i) == '0' { return 0 }
+    if i >= s.len() { fail Invalid {} }
+
+    let total: u64 = 0
+    while i < s.len() {
+        let whole: u64 = 0
+        let digits: u64 = 0
+        while i < s.len() && std.text.is_ascii_digit(s.byte(i)) {
+            let d = (s.byte(i) - '0').to_u64()
+            if whole > (MAX_NS - d) / 10 { fail Invalid {} }
+            whole = whole * 10 + d
+            digits += 1
+            i += 1
+        }
+        let frac: u64 = 0
+        let scale: u64 = 1
+        if i < s.len() && s.byte(i) == '.' {
+            i += 1
+            while i < s.len() && std.text.is_ascii_digit(s.byte(i)) {
+                // Digits below a nanosecond of an hour cannot change the result.
+                if scale < 1_000_000_000_000 {
+                    frac = frac * 10 + (s.byte(i) - '0').to_u64()
+                    scale *= 10
+                }
+                digits += 1
+                i += 1
+            }
+        }
+        if digits == 0 { fail Invalid {} }
+
+        let from = i
+        while i < s.len() && s.byte(i) != '.' && !std.text.is_ascii_digit(s.byte(i)) { i += 1 }
+        let .Some(unit) = unit_ns(s[from..i]) else { fail Invalid {} }
+        if whole > MAX_NS / unit { fail Invalid {} }
+        let part = whole * unit
+        if frac > 0 {
+            part += (frac.to_f64() * (unit.to_f64() / scale.to_f64())).to_u64()
+        }
+        if part > MAX_NS || total > MAX_NS - part { fail Invalid {} }
+        total += part
+    }
+    if neg { 0 - total.to_i64() } else { total.to_i64() }
+}
+
+/// Prints `d` the way Go does: "0s", "1.5ms", "30s", "1m0s".
+pub fn format(d: i64) -> str {
+    if d == 0 { return "0s" }
+    let sign = if d < 0 { "-" } else { "" }
+    let n: u64 = if d < 0 { (0 - d).to_u64() } else { d.to_u64() }
+    if n < 1_000 { return "$sign${n}ns" }
+    if n < 1_000_000 { return "$sign${decimal(n, 1_000)}µs" }
+    if n < 1_000_000_000 { return "$sign${decimal(n, 1_000_000)}ms" }
+    let mins = n / 60_000_000_000
+    let secs = decimal(n % 60_000_000_000, 1_000_000_000)
+    if mins == 0 { return "$sign${secs}s" }
+    if mins < 60 { return "$sign${mins}m${secs}s" }
+    "$sign${mins / 60}h${mins % 60}m${secs}s"
+}
+
+/// `n / unit` as a decimal without trailing zeros; `unit` is a power of ten.
+priv fn decimal(n: u64, unit: u64) -> str {
+    let out = "${n / unit}"
+    let rest = n % unit
+    if rest == 0 { return out }
+    out.push(".")
+    let place = unit / 10
+    while rest > 0 && place > 0 {
+        out.push("${rest / place}")
+        rest %= place
+        place /= 10
+    }
+    out
+}
+
+/// Seconds as a float, for metrics and output.
+pub fn seconds(ns: i64) -> f64 { ns.to_f64() / 1_000_000_000.0 }

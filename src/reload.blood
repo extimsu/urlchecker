@@ -1,0 +1,69 @@
+/// Reloads the targets on SIGHUP, and when the content of the config or target file changes.
+/// Polling the content, rather than file events, also catches a Kubernetes ConfigMap update, which
+/// swaps a symlink.
+namespace urlchecker.reload
+
+pub fn unix_now() -> f64 needs { std.sys.Clock } { std.sys.Clock.wall().ns.to_f64() / 1e9 }
+
+/// A hash over the content of `files`; a missing file counts as empty.
+priv fn hash_files(files: Vec<str>) -> [u8; 32] needs { std.sys.Fs } {
+    let h = std.crypto.Sha256.new()
+    for f in files {
+        h.update(std.bytes.of_str(f))
+        h.update([0])
+        h.update(std.sys.Fs.read(f) ?? [])
+        h.update([0])
+    }
+    h.finish()
+}
+
+/// Handles signals until SIGINT or SIGTERM, which sets `stop`. A load that fails keeps the current
+/// targets.
+pub fn watch(signals: std.sys.SignalWatcher, s: urlchecker.Settings, flags: Vec<(str, str)>, state: std.sync.Shared<std.sync.Mutex<urlchecker.exporter.State>>, stop: std.sync.Atomic<bool>)
+    needs { std.sys.Signals, std.sys.Clock, std.sys.Fs, std.sys.Env, std.Log } {
+    let files: Vec<str> = []
+    for f in flags { if f.0 == "config" && !f.1.is_empty() { files = [f.1.clone()] } }
+    if !s.cfg.file.is_empty() { files.push(s.cfg.file.clone()) }
+    let poll = s.cfg.exporter && s.reload_interval > 0 && !files.is_empty()
+    let last = hash_files(files)
+    let due = std.sys.Clock.now() + s.reload_interval.to_u64()
+    while !stop.load(.Acquire) && !std.tasks.scope_cancelled() {
+        // Short waits: the loop must also notice that the server stopped by itself.
+        let got = std.sys.Signals.wait(signals, .Some(100_000_000)) catch {
+            e => {
+                std.Log.error("cannot watch signals", [.Str("error", urlchecker.net.why(e))])
+                stop.store(true, .Release)
+                return
+            },
+        }
+        let reason = ""
+        if got is .Some(sig) {
+            if !(sig is .Hup) {
+                stop.store(true, .Release)
+                return
+            }
+            // SIGHUP means nothing in --metrics mode, but it must not kill the process either.
+            if s.cfg.exporter { reason = "SIGHUP" }
+        } else if poll && std.sys.Clock.now() >= due {
+            due = std.sys.Clock.now() + s.reload_interval.to_u64()
+            if hash_files(files) != last { reason = "file changed" }
+        }
+        if reason.is_empty() { continue }
+        last = hash_files(files)
+        match (try urlchecker.load(flags)) {
+            .Err(e) => {
+                std.sync.Shared.with_mutex(state, { mut st => st.store.set(.ReloadOk, "", 0.0) })
+                std.Log.error("reload failed, keeping the current targets", [.Str("reason", reason), .Str("error", e.msg)])
+            },
+            .Ok(ns) => {
+                urlchecker.exporter.set_listed(state, ns.targets)
+                let now = unix_now()
+                std.sync.Shared.with_mutex(state, { mut st =>
+                    st.store.set(.ReloadOk, "", 1.0)
+                    st.store.set(.ReloadTime, "", now)
+                })
+                std.Log.info("targets reloaded", [.Str("reason", reason), .Uint("targets", ns.targets.len())])
+            },
+        }
+    }
+}

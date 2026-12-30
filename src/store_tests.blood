@@ -1,0 +1,56 @@
+namespace urlchecker.store
+
+test "label text is sorted and escaped" {
+    assert labels([("b", "2"), ("a", "x\"y\\z\n")]) == "a=\"x\\\"y\\\\z\\n\",b=\"2\""
+}
+
+test "histograms are cumulative, with the bounds in the text of earlier releases" {
+    let s = Store.new()
+    let key = icmp_key("h", "10.0.0.1")
+    s.touch(.IcmpRtt, key)
+    for v in [0.00005f64, 0.0003, 100.0] { s.observe(.IcmpRtt, key, v) }
+    let text = s.render(false)
+    let name = "urlchecker_icmp_response_duration_seconds"
+    for line in [
+        "${name}_bucket{host=\"h\",ip=\"10.0.0.1\",le=\"5e-05\"} 1", "${name}_bucket{host=\"h\",ip=\"10.0.0.1\",le=\"0.0002\"} 1",
+        "${name}_bucket{host=\"h\",ip=\"10.0.0.1\",le=\"0.0004\"} 2", "${name}_bucket{host=\"h\",ip=\"10.0.0.1\",le=\"26.2144\"} 2",
+        "${name}_bucket{host=\"h\",ip=\"10.0.0.1\",le=\"+Inf\"} 3", "${name}_count{host=\"h\",ip=\"10.0.0.1\"} 3", "# TYPE $name histogram",
+    ] {
+        assert text.contains("$line\n")
+    }
+}
+
+test "a forgotten target leaves no series behind" {
+    let s = Store.new()
+    let empty = s.render(false)
+    let targets = [
+        urlchecker.target.parse("https://h/ {a=\"1\"}", "tcp", "80")?, urlchecker.target.parse("dns:///x.test", "tcp", "80")?,
+        urlchecker.target.parse("h:1", "tcp", "80")?,
+    ].to_vec()
+    s.target_info(targets)
+    for t in targets {
+        let o = urlchecker.probe.Outcome { error: "down", http: .Some(urlchecker.probe.HttpInfo { status: 500, cert_expiry: 1 }) }
+        s.record(t, o, 0.1)
+        s.inc(.Retries, check_key(t.metric_name(), t.protocol))
+    }
+    // A host that is the start of another one must not take its series along.
+    s.inc(.IcmpRequests, icmp_key("h", "10.0.0.1"))
+    s.inc(.IcmpRequests, icmp_key("h2", "10.0.0.2"))
+    s.forget(urlchecker.target.parse("icmp://h", "tcp", "80")?)
+    assert s.render(false).contains("host=\"h2\"") && !s.render(false).contains("host=\"h\"")
+    s.forget(urlchecker.target.parse("icmp://h2", "tcp", "80")?)
+    for t in targets { s.forget(t) }
+    s.target_info([])
+    assert s.render(false) == empty
+}
+
+test "OpenMetrics writes counters and floats its own way" {
+    let s = Store.new()
+    s.inc(.Checks, "")
+    s.inc(.Retries, "")
+    let om = s.render(true)
+    assert om.contains("# TYPE urlchecker_total_checks unknown\nurlchecker_total_checks 1.0\n")
+    assert om.contains("# TYPE urlchecker_retry_attempts counter\nurlchecker_retry_attempts_total 1.0\n")
+    assert om.ends_with("# EOF\n")
+    assert s.render(false).contains("# TYPE urlchecker_total_checks counter\nurlchecker_total_checks 1\n")
+}

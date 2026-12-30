@@ -1,0 +1,260 @@
+/// `urlchecker` checks TCP, UDP, ICMP, HTTP(S) and DNS targets, once from the command line or
+/// continuously as a Prometheus exporter.
+namespace urlchecker
+
+/// One-shot mode: at least one target failed.
+priv const EXIT_DOWN: u8 = 1
+/// Bad flags, config or target list.
+priv const EXIT_CONFIG: u8 = 2
+
+/// The values of the config and flags, checked.
+pub struct Settings {
+    pub cfg: urlchecker.config.Config
+    pub timeout: i64
+    pub warn: i64
+    pub crit: i64
+    pub retry_delay: i64
+    pub check_interval: i64
+    pub ping_interval: i64
+    pub reload_interval: i64
+    pub resolve_interval: i64
+    pub targets: Vec<urlchecker.target.Target>
+    pub discovery: Option<urlchecker.discovery.Options>
+}
+
+priv fn duration_of(name: str, text: str) -> i64 fails { Error } {
+    let d = urlchecker.duration.parse(text) ?? -1
+    if d < 0 { fail Error { msg: "invalid $name \"$text\" (use a duration like 500ms, 5s or 1m)" } }
+    d
+}
+
+/// Reads the config file, applies the flags and loads the targets. The exporter calls it again to
+/// reload.
+pub fn load(flags: Vec<(str, str)>) -> Settings needs { std.sys.Fs, std.sys.Env } fails { Error } {
+    let config_file = ""
+    for f in flags { if f.0 == "config" { config_file = f.1.clone() } }
+    let cfg = if config_file.is_empty() { urlchecker.config.Config {} } else { urlchecker.config.load(config_file)? }
+    urlchecker.flags.apply(flags, mut cfg)
+    resolve(cfg)?
+}
+
+priv fn resolve(cfg: urlchecker.config.Config) -> Settings needs { std.sys.Fs, std.sys.Env } fails { Error } {
+    let s = Settings {
+        cfg: cfg.clone(),
+        timeout: duration_of("timeout", cfg.timeout)?,
+        warn: duration_of("warning threshold", cfg.warning_threshold)?,
+        crit: duration_of("critical threshold", cfg.critical_threshold)?,
+        retry_delay: duration_of("retry delay", cfg.retry_delay)?,
+        check_interval: duration_of("check interval", cfg.check_interval)?,
+        ping_interval: duration_of("ping interval", cfg.ping_interval)?,
+        reload_interval: duration_of("reload interval", cfg.reload_interval)?,
+        resolve_interval: duration_of("resolve interval", cfg.resolve_interval)?,
+        targets: [],
+        discovery: discovery_of(cfg)?,
+    }
+    if s.check_interval <= 0 || s.ping_interval <= 0 || s.timeout <= 0 {
+        fail Error { msg: "timeout, check interval and ping interval must be positive" }
+    }
+    if !cfg.file.is_empty() {
+        s.targets = urlchecker.target.read_file(cfg.file, cfg.protocol, cfg.port, cfg.group_name)?
+    }
+    for u in cfg.urls { s.targets.push(grouped(u, cfg, cfg.group_name)?) }
+    for g in cfg.groups { for u in g.urls { s.targets.push(grouped(u, cfg, g.name)?) } }
+    urlchecker.target.unique(s.targets)?
+    s
+}
+
+priv fn discovery_of(cfg: urlchecker.config.Config) -> Option<urlchecker.discovery.Options> needs { std.sys.Env } fails { Error } {
+    if cfg.discover_nodes.is_empty() { return .None }
+    let o = urlchecker.discovery.parse_spec(cfg.discover_nodes)?
+    o.interval = duration_of("discovery interval", cfg.discovery_interval)?
+    if o.interval <= 0 { fail Error { msg: "invalid discovery interval \"${cfg.discovery_interval}\"" } }
+    if cfg.discover_exclude_self {
+        o.exclude_node = std.sys.Env.var("NODE_NAME") ?? ""
+        if o.exclude_node.is_empty() { fail Error { msg: "--discover-exclude-self needs $$NODE_NAME (set it from spec.nodeName)" } }
+    }
+    .Some(o)
+}
+
+priv fn grouped(line: str, cfg: urlchecker.config.Config, group: str) -> urlchecker.target.Target fails { Error } {
+    let t = urlchecker.target.parse(line, cfg.protocol, cfg.port)?
+    t.group = group.clone()
+    t
+}
+
+priv fn print_error(msg: str) needs { std.sys.Stdio } { let _ = try std.sys.Stdio.write_err_bytes(std.bytes.of_str("urlchecker: $msg\n")) }
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    provide { urlchecker.native.C, std.tasks.PoolTasks } { run(std.os.args()) }
+}
+
+priv fn run(args: Vec<str>) -> u8 needs { std.sys.Host, urlchecker.native.C, std.tasks.Tasks } {
+    let parsed = urlchecker.flags.parse(args) catch {
+        Error { msg } => {
+            let _ = try std.sys.Stdio.write_err_bytes(std.bytes.of_str("$msg\n${urlchecker.flags.usage()}"))
+            return EXIT_CONFIG
+        },
+    }
+    let .Given { flags } = parsed else {
+        let _ = try std.sys.Stdio.write_err_bytes(std.bytes.of_str(urlchecker.flags.usage()))
+        return 0
+    }
+    for f in flags {
+        if f.0 == "version" && f.1 == "true" {
+            let _ = try std.sys.Stdio.write_out(std.bytes.of_str(urlchecker.version.text()))
+            return 0
+        }
+    }
+    let s = load(flags) catch { Error { msg } => { print_error(msg); return EXIT_CONFIG } }
+    let level = urlchecker.log.level_of(s.cfg.log_level) catch { Error { msg } => { print_error(msg); return EXIT_CONFIG } }
+    let json = match s.cfg.log_format {
+        "text" | "" => false,
+        "json" => true,
+        other => { print_error("invalid log format \"$other\" (want text or json)"); return EXIT_CONFIG },
+    }
+    if !(s.discovery is .None) && !s.cfg.exporter {
+        print_error("--discover-nodes needs --exporter")
+        return EXIT_CONFIG
+    }
+    provide { urlchecker.log.Stderr(level, json) } {
+        for f in flags {
+            if f.0 == "circuit-threshold" || f.0 == "circuit-timeout" {
+                let name = "--${f.0}"
+                std.Log.warn("flag is deprecated and ignored: the circuit breaker was removed in 0.3.0", [.Str("flag", name)])
+            }
+        }
+        for key in s.cfg.deprecated_keys() { std.Log.warn("config key is deprecated and ignored", [.Str("key", key)]) }
+        if s.targets.is_empty() && s.discovery is .None {
+            let _ = try std.sys.Stdio.write_err_bytes(std.bytes.of_str(urlchecker.flags.SHORT_HELP))
+            return EXIT_CONFIG
+        }
+        let trust = urlchecker.probe.Trust.load()
+        if s.cfg.exporter || s.cfg.metrics { return serve(s, flags, trust) }
+        let o = s.options()
+        let results = check_once(s.targets, o, trust)
+        let _ = try std.sys.Stdio.write_out(std.bytes.of_str(urlchecker.cli.report(results, o)))
+        if urlchecker.cli.all_up(results) { 0 } else { EXIT_DOWN }
+    }
+}
+
+/// Checks every target. SIGINT or SIGTERM cuts the rest short, and what is known is still printed.
+priv fn check_once(targets: Vec<urlchecker.target.Target>, o: urlchecker.cli.Options, trust: urlchecker.probe.Trust) -> Vec<urlchecker.cli.Checked>
+    needs { std.sys.Host, urlchecker.native.C, std.tasks.Tasks } {
+    let signals = std.sys.Signals.open([.Int, .Term]) catch {
+        // Not worth failing the checks for.
+        std.sys.IoError { .. } => return urlchecker.cli.check_all(targets, o, trust),
+    }
+    defer { let _ = try std.sys.Signals.close(move signals) }
+    let done = std.sync.Atomic.new(false)
+    scope {
+        let work = fork {
+            defer done.store(true, .Release)
+            urlchecker.cli.check_all(targets, o, trust)
+        }
+        while !done.load(.Acquire) {
+            if (std.sys.Signals.wait(signals, .Some(10_000_000)) ?? .None) is .Some(_) {
+                std.tasks.scope_token().cancel()
+                break
+            }
+        }
+        match move work.join() { .Ok(r) => r, .Err(_) => [] }
+    }
+}
+
+priv fn Settings.options(s: Settings) -> urlchecker.cli.Options {
+    urlchecker.cli.Options { timeout: s.timeout, warn: s.warn, crit: s.crit, retries: s.cfg.retry_count, retry_delay: s.retry_delay, json: s.cfg.json_output }
+}
+
+/// The exporter and metrics modes: checks and serves until SIGINT or SIGTERM.
+priv fn serve(s: Settings, flags: Vec<(str, str)>, trust: urlchecker.probe.Trust) -> u8
+    needs { std.sys.Host, urlchecker.native.C, std.tasks.Tasks, std.Log } {
+    // Watch for signals before anything else runs, so that none is lost.
+    let signals = std.sys.Signals.open([.Int, .Term, .Hup]) catch {
+        e => {
+            std.Log.error("cannot watch signals", [.Str("error", urlchecker.net.why(e))])
+            return EXIT_CONFIG
+        },
+    }
+    defer { let _ = try std.sys.Signals.close(move signals) }
+    let listener = urlchecker.web.listen(s.cfg.metrics_port) catch {
+        Error { msg } => {
+            std.Log.error("metrics server failed", [.Str("error", msg)])
+            return EXIT_CONFIG
+        },
+    }
+    defer std.sys.Net.close_quiet(move listener)
+    let addr = ":${s.cfg.metrics_port}"
+    std.Log.info("serving metrics", [.Str("addr", addr)])
+
+    let state = urlchecker.exporter.new_state()
+    defer std.sync.Shared.release_mutex(move state)
+    std.sync.Shared.with_mutex(state, { mut st =>
+        st.store.set(.BuildInfo, urlchecker.store.labels([
+            ("version", urlchecker.version.VERSION.clone()), ("revision", urlchecker.version.COMMIT.clone()), ("bloodversion", urlchecker.version.BLOOD.clone()),
+        ]), 1.0)
+        st.store.set(.ReloadOk, "", 1.0)
+        st.store.set(.ReloadTime, "", urlchecker.reload.unix_now())
+    })
+    let access = try urlchecker.discovery.in_cluster()
+    let stop = std.sync.Atomic.new(false)
+    let failed = false
+    scope {
+        let work = fork {
+            if s.cfg.exporter {
+                urlchecker.exporter.set_listed(state, s.targets)
+                urlchecker.exporter.run(state, urlchecker.exporter.Options {
+                    // ponytail: every worker is a thread, so there is a ceiling. Raise it with async probes.
+                    workers: std.num.min(std.num.max(s.cfg.workers, 1), 1000).to_u64(),
+                    check_interval: s.check_interval.to_u64(),
+                    ping_interval: s.ping_interval.to_u64(),
+                    timeout: s.timeout.to_u64(),
+                    resolve_interval: (if s.resolve_interval > 0 { s.resolve_interval } else { urlchecker.duration.MINUTE }).to_u64(),
+                }, trust)
+            } else {
+                check_repeatedly(s, state, trust)
+            }
+        }
+        let web = fork {
+            // If the server stops by itself, everything stops.
+            defer stop.store(true, .Release)
+            urlchecker.web.serve(listener, state, stop)?
+        }
+        let nodes = fork { if s.discovery is .Some(d) { urlchecker.discovery.watch(d, access, state) } }
+        urlchecker.reload.watch(signals, s, flags, state, stop)
+        if web.join() is .Err(e) {
+            std.Log.error("metrics server failed", [.Str("error", e.msg)])
+            failed = true
+        }
+        std.tasks.scope_token().cancel()
+        let _ = work.join()
+        let _ = nodes.join()
+    }
+    if failed { return EXIT_CONFIG }
+    std.Log.info("stopped")
+    0
+}
+
+/// `--metrics`: the one-shot checks, retries included, every interval.
+priv fn check_repeatedly(s: Settings, state: std.sync.Shared<std.sync.Mutex<urlchecker.exporter.State>>, trust: urlchecker.probe.Trust)
+    needs { std.tasks.Tasks, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.Fs, urlchecker.native.C } {
+    std.sync.Shared.with_mutex(state, { mut st =>
+        st.ready = true
+        st.store.target_info(s.targets)
+    })
+    let o = s.options()
+    let due = std.sys.Clock.now()
+    loop {
+        let results = std.tasks.for_n_bounded(s.targets.len(), urlchecker.cli.MAX_PARALLEL, { i =>
+            let r = urlchecker.cli.check_one(s.targets[i], o, trust)
+            // At once: a slow target must not hold back the others.
+            if !std.tasks.scope_cancelled() { std.sync.Shared.with_mutex(state, { mut st => urlchecker.cli.record(mut st.store, r) }) }
+            r
+        })
+        if std.tasks.scope_cancelled() { return }
+        let _ = try std.sys.Stdio.write_out(std.bytes.of_str(urlchecker.cli.report(results, o)))
+        std.sync.Shared.with_mutex(state, { mut st => urlchecker.cli.record_groups(mut st.store, results) })
+        let now = std.sys.Clock.now()
+        due = std.num.max(due + s.check_interval.to_u64(), now)
+        if (try std.tasks.sleep(std.time.Duration { ns: (due - now).to_i64() })).is_err() { return }
+    }
+}

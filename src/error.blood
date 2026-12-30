@@ -1,0 +1,9 @@
+/// The one error the program reports to people: a message, already in its final words.
+namespace urlchecker
+
+@derive(Eq)
+pub struct Error { pub msg: str }
+
+impl std.Show for Error {
+    fn show(e: Self, mut out: str) { out.push(e.msg) }
+}

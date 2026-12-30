@@ -1,0 +1,56 @@
+/// The log on stderr, one line per event: `time=… level=INFO msg="…" key=value`, or JSON.
+namespace urlchecker.log
+
+pub fn level_of(name: str) -> std.log.Level fails { urlchecker.Error } {
+    match std.text.upper(name) {
+        "DEBUG" => .Debug,
+        "INFO" => .Info,
+        "WARN" => .Warn,
+        "ERROR" => .Error,
+        _ => fail urlchecker.Error { msg: "invalid log level \"$name\"" },
+    }
+}
+
+/// A value as text: quoted when it is empty or holds anything that would break `key=value`.
+priv fn quoted(v: str) -> str {
+    let plain = !v.is_empty()
+    for i in 0..v.len() {
+        let c = v.byte(i)
+        if c <= ' ' || c == '"' || c == '=' || c == '\\' || c >= 127 { plain = false }
+    }
+    // JSON quoting escapes line breaks, so a value cannot forge a second log line.
+    if plain { v.clone() } else { std.json.encode(v) }
+}
+
+pub fn line(time: str, level: std.log.Level, msg: str, fields: [std.log.Field], json: bool) -> str {
+    let name = std.text.upper(level.as_str())
+    let out = if json { "{\"time\":\"$time\",\"level\":\"$name\",\"msg\":${std.json.encode(msg)}" } else { "time=$time level=$name msg=${quoted(msg)}" }
+    for f in fields {
+        let key = f.key().to_owned()
+        let value = match f {
+            .Str(_, v) => if json { std.json.encode(v.to_owned()) } else { quoted(v.to_owned()) },
+            .Int(_, v) => "$v",
+            .Uint(_, v) => "$v",
+            .Float(_, v) => "$v",
+            .Bool(_, v) => "$v",
+        }
+        out.push(if json { ",${std.json.encode(key)}:$value" } else { " $key=$value" })
+    }
+    out.push(if json { "}\n" } else { "\n" })
+    out
+}
+
+pub layer Stderr(min: std.log.Level, json: bool): std.Log needs { std.sys.Stdio, std.sys.Clock } {
+    fn enabled(level: std.log.Level, _target: str) -> bool { level.severity() >= min.severity() }
+
+    fn emit(level: std.log.Level, _target: str, _ctx: Option<std.log.SpanContext>, msg: str, fields: [std.log.Field]) {
+        if level.severity() < min.severity() { return }
+        let text = line(std.time.format_rfc3339(std.sys.Clock.wall()), level, msg, fields, json)
+        // Nothing sensible can be done when stderr is gone.
+        let _ = try std.sys.Stdio.write_err_bytes(std.bytes.of_str(text))
+    }
+
+    fn begin_span(_level: std.log.Level, _target: str, _parent: Option<std.log.SpanContext>, _name: str, _fields: [std.log.Field]) -> Option<std.log.SpanOpen> { .None }
+
+    fn end_span(move open: std.log.SpanOpen, _status: std.log.SpanStatus, _fields: [std.log.Field]) { let _ = open.into_parts() }
+}
